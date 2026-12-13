@@ -1,6 +1,5 @@
 grid 128 64 64
 param sparse 1
-param sparseMaxActive 1
 param gamma 0.14
 param loadPad 2
 param f16Krylov 1

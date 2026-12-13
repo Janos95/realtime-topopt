@@ -14,6 +14,8 @@
 
 namespace topopt {
 
+using Vec3 = std::array<double, 3>;
+
 struct Grid {
   uint32_t nx = 0, ny = 0, nz = 0;  // cells
   uint64_t cells() const { return uint64_t(nx) * ny * nz; }
@@ -29,7 +31,7 @@ struct Support {
 };
 
 // A downward patch load: centre (cx, cy, cz), full widths w (x) and wz (z; negative: same length as w in domain
-// units), all normalized; total force F.
+// units), all normalized; total force F. The end weights interpolate linearly between nodes.
 struct Load {
   double cx = 0.5, cy = 0.5, cz = 0.5;
   double w = 0.06;
@@ -42,12 +44,12 @@ struct Camera {
   double az = 0.75, el = 0.36;  // radians
   double dist = 3.1;            // domain units
   double fov = 30;              // vertical field of view, degrees
-  std::optional<std::array<double, 3>> target;
+  std::optional<Vec3> target;
   double sigma = 12, power = 8;      // opacity model: extinction sigma * phi^power per cell
   std::optional<double> exposure;    // studio look; default: StudioOptions::exposure
 };
 
-// Profiling hook: called with the name of a GPU stage ("pack", "grad", "march", ...) when its pass is created.
+// Profiling hook: called with the name of a GPU stage ("pack", "march", ...) when its pass is created.
 // Return the timestamp writes for that pass, or nullptr for none. The pointer must stay valid until the call that
 // received the hook returns.
 using PassTimestamps = std::function<const wgpu::PassTimestampWrites*(const char* stage)>;

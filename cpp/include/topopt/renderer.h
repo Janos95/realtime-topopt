@@ -8,7 +8,7 @@
 //   topopt::Renderer r(device, grid, phiBuffer, {.width = 1280, .height = 720});
 //   r.setView(camera, load, supports);
 //   r.encodeTo(encoder, surfaceView, surfaceFormat);       // or encode() / encodeToStorage()
-// Volume preparation (display volume, brick grid, transmittance pyramid) runs inside encode*() while `volume` is
+// Volume preparation (display volume, brick grid, opacity pyramid) runs inside encode*() while `volume` is
 // true; pass false for frames where only the camera changed.
 //
 // Needs only core WebGPU. phiBuffer must have Storage usage and hold nx * ny * nz f32; nx must be a multiple of 4.
@@ -43,24 +43,25 @@ struct StudioOptions {
   bool dither = true;
   bool preint = true;   // integrate the opacity between samples; false: point samples as in the classic look
   bool jitter = false;  // per-pixel offset of the first sample (only useful with preint = false)
-  double step = 0.3;    // ray step in cells
+  double step = 0.4;    // ray step in cells
   Material material = Material::resin();
-  std::array<double, 3> light{-0.45, 1.0, 0.65};  // direction to the key light
+  std::array<double, 3> light{-0.62, 1.0, 0.60};  // direction to the key light
   double key = 1.75;                              // key light: radiance scale,
   std::array<double, 3> keyColor{1.0, 0.97, 0.92};  // tint,
-  double softness = 0.07;                           // tan of the light's angular radius
-  std::array<double, 3> sky{0.25, 0.27, 0.31};      // ambient light: zenith radiance
-  std::array<double, 3> horizon{0.11, 0.12, 0.14};  // and horizon radiance
-  double rim = 0.9;                                 // rim light (reflections only)
+  double softness = 0.075;                          // tan of the light's angular radius
+  std::array<double, 3> sky{0.30, 0.32, 0.41};      // ambient light: zenith radiance
+  std::array<double, 3> horizon{0.12, 0.135, 0.175}; // and horizon radiance
+  double rim = 1.4;                                 // rim light (reflections only)
   // floor: reflectance scale (lit separately from the part, so it may exceed 1), height, radius of the light pool,
   // brightness far away relative to the pool, and how much of its light reaches the part from below
   std::array<double, 3> floor{1.75, 1.75, 1.75};
-  double groundY = -0.006, pool = 2.6, far = 0.82, bounce = 0.25;
+  double groundY = -0.006, pool = 2.6, far = 0.82, bounce = 0.15;
   // shading normals from 4-cell voxel means where the surface is broad
   bool smoothNormals = true;
-  double normalLod = 0, normalLo = 0.15, normalHi = 0.5;
-  double aoRange = 0.6, groundAoRange = 0.9, bias = 2.0;  // occlusion ranges (domain heights), cone start offset (cells)
-  double exposure = 1.0, vignette = 0.22, contrast = 1.22, saturation = 1.08;  // AgX look
+  double normalLod = 0, normalLo = 0.025, normalHi = 0.275;
+  double aoRange = 0.6, groundAoRange = 0.9;  // occlusion ranges in domain heights
+  double bias = 3.2;  // cone start offset in cells, outside the filter footprint of the 2-cell voxels
+  double exposure = 1.0, vignette = 0.29, contrast = 1.23, saturation = 1.08;  // AgX look
 };
 
 struct RendererOptions {
@@ -76,10 +77,22 @@ struct RendererOptions {
   enum class Present { Blit, Fragment } present = Present::Blit;
 };
 
+// A common camera basis for rendering, picking and drawing handles.
+struct Projection {
+  Vec3 eye, fw, rt, up;
+  double t, W, H;
+  Projection(const Camera& cam, double width, double height, double lx = 2, double lz = 1);
+  // Project into pixels from the top left, with depth in z. False behind the eye.
+  bool project(const Vec3& p, Vec3& pixel) const;
+};
+
+struct LoadArrow { Vec3 tip, tail; double alpha = 1; };
+
 struct ViewExtras {
-  bool loadArrows = true;
+  bool loadArrows = true;  // standard patch
   struct Box { std::array<double, 3> lo{}, hi{}; bool highlight = false; };
   std::optional<Box> clearBox;  // domain units
+  std::span<const LoadArrow> arrows;  // custom arrows, e.g. along a ribbon. Read during setView, up to 32 total.
 };
 
 class Renderer {
@@ -94,11 +107,10 @@ class Renderer {
   const RendererOptions& options() const;
 
   // Camera, load arrows and supports (up to 6 are drawn) for the following encode*() calls. Writes one uniform
-  // buffer through the queue. extras: no load arrows (a ribbon load has no patch to point at), a clearance box
-  // drawn as an orange wireframe (studio look).
+  // buffer through the queue. Only the studio look draws the clearance box.
   void setView(const Camera& camera, const Load& load, std::span<const Support> supports, const ViewExtras& extras = {});
 
-  // Volume prep alone: phi -> display volume, brick grid, transmittance pyramid. Needed once per change of phi.
+  // Volume prep alone: phi -> display volume, brick grid, opacity pyramid. Needed once per change of phi.
   void encodeVolume(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
 
   // Renders into output(): width * height RGBA8 pixels, row 0 at the top, display-encoded.
@@ -117,7 +129,7 @@ class Renderer {
                        wgpu::TextureFormat format = wgpu::TextureFormat::RGBA8Unorm, bool volume = true,
                        const PassTimestamps& ts = nullptr);
 
-  // The 144 floats last written by setView (for tests).
+  // The floats last written by setView (for tests).
   std::span<const float> viewUniforms() const;
 
   // Expanded WGSL of the shader variants this configuration uses, by name (for tests and inspection).

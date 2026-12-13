@@ -2,9 +2,8 @@
 //   topopt_solver_profile [--scene base|corners|deck|footbridge] [--n N] [--at U1,U2,...] [--reps R]
 //                         [--f16 0|1] [--occupancy EVERY] [--until U]
 // --at: after that many updates, R updates are encoded with every kernel in a pass of its own and timed with
-// timestamp queries; per kernel the minimum over the updates in which it ran is printed, separately for updates
-// with a design step (gate open) and without (gate closed: a second state step runs instead). MB is the total size
-// of the buffers the kernel binds, GB/s that size over the time (an upper bound of the achieved bandwidth).
+// timestamp queries. Report minima for each distinct sequence of kernels.
+// MB counts entire bound buffers, an upper bound on traffic.
 // --occupancy: every EVERY updates, read the design back and print the fraction of cells with material and of
 // 8^3 / 4^3 / 16^3 bricks that contain material, alone and with a ring of one brick around them.
 #include "common/native.h"
@@ -24,8 +23,7 @@ struct Args {
   std::string scene = "base";
   uint32_t n = 256;
   std::vector<int> at{150};
-  int reps = 12, occupancy = 0, until = -1, f16 = -1, sparse = -1, rings = -1, period = -1;
-  double voidTol = -1;
+  int reps = 12, occupancy = 0, until = -1, f16 = -1, sparse = -1, rings = -1, coarseStart = -1;
   double phiTol = 1e-3, minMs = 0.06;
   std::string dumpPhi;  // write the final design (nx * ny * nz f32) to this file
   bool raw = false;
@@ -80,27 +78,24 @@ int main(int argc, char** argv) {
     else if (k == "--f16") a.f16 = std::atoi(next());
     else if (k == "--sparse") a.sparse = std::atoi(next());
     else if (k == "--rings") a.rings = std::atoi(next());
-    else if (k == "--period") a.period = std::atoi(next());
-    else if (k == "--void-tol") a.voidTol = std::atof(next());
+    else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
     else if (k == "--tol") a.phiTol = std::atof(next());
     else if (k == "--min-ms") a.minMs = std::atof(next());
     else if (k == "--dump-phi") a.dumpPhi = next();
     else if (k == "--raw") a.raw = true;
-    else { std::fprintf(stderr, "usage: topopt_solver_profile [--scene S] [--n N] [--at U1,U2,...] [--reps R] [--f16 0|1] [--occupancy EVERY] [--until U] [--tol T]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_solver_profile [--scene S] [--n N] [--at U1,U2,...] [--reps R] [--f16 0|1] [--occupancy EVERY] [--until U] [--tol T] [--sparse 0|1] [--coarse-start N] [--rings R] [--min-ms MS] [--raw] [--dump-phi FILE]\n"); return 2; }
   }
   const app::Scene* sc = app::findScene(a.scene);
   if (!sc) { std::fprintf(stderr, "unknown scene\n"); return 2; }
   try {
     app::Gpu gpu = app::createGpu({.verbose = true});
     const topopt::Grid grid{2 * a.n, a.n, a.n};
-    topopt::SolverParams params = app::solverParams(*sc);
+    topopt::SolverParams params = app::solverParams(*sc, grid.ny);
     params.deferShow = false;  // (this tool reads phi() between updates)
     if (a.f16 >= 0) params.f16Krylov = a.f16 != 0;
-    params.sparse = a.sparse > 0;  // the tools measure the plain solver unless asked otherwise
-    params.coarseStart = 0;
+    if (a.sparse >= 0) params.sparse = a.sparse != 0;
+    if (a.coarseStart >= 0) params.coarseStart = a.coarseStart;
     if (a.rings >= 0) params.sparseRings = a.rings;
-    if (a.period > 0) params.sparsePeriod = a.period;
-    if (a.voidTol >= 0) params.sparseVoidTol = a.voidTol;
     topopt::Solver solver(gpu.device, grid, params);
     solver.setScene(sc->supports);
     app::FootbridgeState fb;
@@ -151,7 +146,6 @@ int main(int argc, char** argv) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver.encodeStep(enc);
         submit(gpu, enc);
-        app::settleDecisions(gpu, solver);
         u++;
         if (u % 16 == 0) gpu.waitIdle();
       }
@@ -161,36 +155,47 @@ int main(int argc, char** argv) {
     for (int target : at) {
       plain(target - u);
       gpu.waitIdle();
-      // R profiled updates; per kernel index the minimum over the updates of each kind
-      std::vector<topopt::Solver::KernelSpan> spans;
-      std::map<int, std::vector<double>> best;  // kind (0 gate closed, 1 open) -> ms per kernel
-      std::map<int, int> count;
-      std::map<int, double> bestTotal;
+      struct Sample {
+        std::vector<topopt::Solver::KernelSpan> spans;
+        std::vector<double> best;
+        double total = 1e30;
+        int count = 0;
+      };
+      std::map<std::string, Sample> groups;
       for (int rep = 0; rep < a.reps; rep++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        spans = solver.encodeStepPerKernel(enc, [&](size_t i) { return i < cap ? &writes[i] : nullptr; });
-        const uint32_t n = uint32_t(std::min<size_t>(spans.size(), cap));
+        const auto spans = solver.encodeStepPerKernel(enc, [&](size_t i) { return i < cap ? &writes[i] : nullptr; });
+        if (spans.empty() || spans.size() > cap) throw std::runtime_error("invalid number of kernel timestamps");
+        const uint32_t n = uint32_t(spans.size());
         enc.ResolveQuerySet(qs, 0, 2 * n, resolve, 0);
         submit(gpu, enc);
         u++;
         const auto t = gpu.readAs<int64_t>(resolve, 0, 2 * n);
         std::vector<double> ms(n);
-        // gate closed: the gated kernels of the state phase (the second state step) ran
-        double state2Ms = 0;
-        for (uint32_t i = 0; i < n; i++) { ms[i] = double(t[2 * i + 1] - t[2 * i]) / 1e6; if (spans[i].phase == "state" && spans[i].gated) state2Ms += ms[i]; }
-        const int kind = state2Ms > 2.0 * double(grid.cells()) / 33.5e6 ? 0 : 1;
+        std::string key;
+        for (uint32_t i = 0; i < n; i++) {
+          ms[i] = double(t[2 * i + 1] - t[2 * i]) / 1e6;
+          key += spans[i].phase + "/" + spans[i].kernel + "\n";
+        }
         const double total = double(t[2 * n - 1] - t[0]) / 1e6;
         if (a.raw) {  // every update on its own: the kernels above the threshold, in order
           std::printf("update %d: %.2f ms |", u - 1, total);
           for (uint32_t i = 0; i < n; i++) if (ms[i] >= a.minMs) std::printf(" %s %.2f", spans[i].kernel.substr(0, spans[i].kernel.find(' ')).c_str(), ms[i]);
           std::printf("\n");
         }
-        if (!count[kind]++) { best[kind] = ms; bestTotal[kind] = total; }
-        else { for (uint32_t i = 0; i < n; i++) best[kind][i] = std::min(best[kind][i], ms[i]); bestTotal[kind] = std::min(bestTotal[kind], total); }
+        auto& sample = groups[key];
+        if (!sample.count++) {
+          sample.spans = spans;
+          sample.best = ms;
+        }
+        for (uint32_t i = 0; i < n; i++) sample.best[i] = std::min(sample.best[i], ms[i]);
+        sample.total = std::min(sample.total, total);
       }
-      for (const auto& [kind, ms] : best) {
-        std::printf("\n== %s %ux%ux%u, updates %d..%d, %s: %d of %d updates; whole update (first kernel start to last kernel end) min %.3f ms\n", sc->key.c_str(),
-                    grid.nx, grid.ny, grid.nz, target, target + a.reps - 1, kind ? "design step (gate open)" : "no design step (gate closed)", count[kind], a.reps, bestTotal[kind]);
+      for (const auto& [key, sample] : groups) {
+        const auto& ms = sample.best;
+        const auto& spans = sample.spans;
+        std::printf("\n== %s %ux%ux%u, updates %d..%d, %d of %d updates, min %.3f ms\n", sc->key.c_str(),
+                    grid.nx, grid.ny, grid.nz, target, target + a.reps - 1, sample.count, a.reps, sample.total);
         std::printf("%-7s %-62s %8s %8s %7s\n", "phase", "kernel", "ms", "MB", "GB/s");
         double sum = 0;
         std::map<std::string, double> perPhase, perLevel;
@@ -200,7 +205,7 @@ int main(int argc, char** argv) {
           perLevel[lp == std::string::npos ? "?" : spans[i].kernel.substr(lp + 1)] += ms[i];
           if (ms[i] < a.minMs) continue;
           const double mb = double(spans[i].boundBytes) / 1e6;
-          std::printf("%-7s %-62s %8.3f %8.0f %7.0f%s\n", spans[i].phase.c_str(), spans[i].kernel.c_str(), ms[i], mb, mb / ms[i], spans[i].gated ? "  (gated)" : "");
+          std::printf("%-7s %-62s %8.3f %8.0f %7.0f\n", spans[i].phase.c_str(), spans[i].kernel.c_str(), ms[i], mb, ms[i] > 0 ? mb / ms[i] : 0.0);
         }
         std::printf("sum of kernels %.3f ms;", sum);
         for (const auto& [ph, v] : perPhase) std::printf("  %s %.3f", ph.c_str(), v);

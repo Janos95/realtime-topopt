@@ -1,19 +1,5 @@
-// Classic look: ray march of the rgba8 display volume (rgb = gradient code, a = phi) with the flat shading of the
-// first renderer. STAGE: compute (storage buffer) | fragment (render pass) | storage (compute into a storage texture
-// of format FORMAT).
-
-const NE: f32 = 2.0;
-struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
-  skip: vec4f, // x: primary empty threshold on the brick value, y: shadow threshold, z: brick edge in cells
-  alo: vec4f, ahi: vec4f, // bounding box of the load arrows; alo.w > 0.5: arrows are shown
-  bd: vec4f }; // brick grid size
-@group(0) @binding(0) var<uniform> U: Uni;
-@group(0) @binding(1) var T: texture_3d<f32>;
-@group(0) @binding(2) var SM: sampler;
-@group(0) @binding(4) var<storage, read> BR: array<u32>;
-fn volAt(p: vec3f) -> vec4f { return textureSampleLevel(T, SM, p / vec3f(U.eye.w, 1.0, U.fw.w), 0.0); }
-fn phiAt(p: vec3f) -> f32 { return volAt(p).a; }
+// Classic look with a central difference normal at each visible sample.
+#include "render/view.wgsl" STUDIO=0
 fn sigma(phi: f32) -> f32 { return U.img.z * pow(clamp(phi, 0.0, 1.0), U.img.w) / U.light.w; } // per unit length
 fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
   let inv = 1.0 / d;
@@ -22,7 +8,6 @@ fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
   return vec2f(max(max(tmin.x, tmin.y), max(tmin.z, 0.0)), min(min(tmax.x, tmax.y), tmax.z));
 }
 fn brickAt(c: vec3i, bd: vec3i) -> f32 { return f32(BR[u32((c.z * bd.y + c.y) * bd.x + c.x)] & 255u); }
-#include "render/sdf.wgsl"
 
 // samples t = 2h + 1.5h * k (k < 400); bricks at or below the shadow threshold are stepped over
 fn shadow(p: vec3f) -> f32 {
@@ -68,14 +53,9 @@ fn render(pix: vec2u) -> vec3f {
   let ext = vec3f(U.eye.w, 1.0, U.fw.w);
   // background: soft vertical gradient (linear space)
   let bg = mix(vec3f(0.80, 0.81, 0.83), vec3f(0.97, 0.97, 0.96), clamp(uv.y * 0.5 + 0.6, 0.0, 1.0));
-  // arrows: sphere trace, only for rays that reach the arrows' bounding box
-  var tA = 1e9;
-  let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = 0.0;
-    for (var k = 0; k < 160; k++) { let dd = sdArrows(o + t * d); if (dd < 0.0005) { tA = t; break; } t += dd; if (t > 50.0) { break; } } }
   // supports (clamped regions), drawn as hatched violet slabs
   var tW = 1e9;
-  for (var k = 0; k < i32(U.load2.z); k++) {
+  for (var k = 0; k < i32(U.counts.z); k++) {
     let sh = boxHit(o, d, U.slo[k].xyz, U.shi[k].xyz);
     if (sh.y > sh.x && sh.x < tW) { tW = sh.x; }
   }
@@ -86,7 +66,7 @@ fn render(pix: vec2u) -> vec3f {
   var amb = vec3f(0.0); var dif = vec3f(0.0); // split so the shadow can scale the direct part
   var pS = vec3f(-1.0); var haveS = false;
   let albedo = vec3f(0.62, 0.64, 0.68);
-  var wallDone = false; var arrowDone = false;
+  var wallDone = false;
   // per-pixel jitter of the first sample turns step aliasing (wood-grain bands) into fine noise
   let hs = fract(sin(dot(vec2f(pix), vec2f(12.9898, 78.233))) * 43758.5453);
   // volume samples at t0 + k * dt, k < nS
@@ -119,21 +99,11 @@ fn render(pix: vec2u) -> vec3f {
       #include "render/march_surf.wgsl" TC=t
       if (Tr < 0.004) { done = true; break; }
       let p = o + t * d;
-      let vs = volAt(p);
-      let sg = sigma(vs.a);
+      let sg = sigma(phiAt(p));
       if (sg * dt > 1e-4) {
         let a = 1.0 - exp(-sg * dt);
         // gradient normal (outward = towards lower phi)
-        let e = NE * h;
-        var dl = vs.rgb * 2.0 - vec3f(256.0 / 255.0); // stored: 128 + 255 (phi(p + e) - phi(p - e)) / 2
-              // Within half a cell of a domain face the texture coordinate is clamped, while the tap pointing
-              // inwards should keep moving with p: take that axis from two samples (first samples of rays that
-              // enter straight into material, e.g. the loaded top face).
-              let lo = p < vec3f(0.5 * h); let hi = p > ext - vec3f(0.5 * h);
-              if (lo.x || hi.x) { dl.x = phiAt(p + vec3f(e, 0.0, 0.0)) - phiAt(p - vec3f(e, 0.0, 0.0)); }
-              if (lo.y || hi.y) { dl.y = phiAt(p + vec3f(0.0, e, 0.0)) - phiAt(p - vec3f(0.0, e, 0.0)); }
-              if (lo.z || hi.z) { dl.z = phiAt(p + vec3f(0.0, 0.0, e)) - phiAt(p - vec3f(0.0, 0.0, e)); }
-              let gr = dl / (2.0 * e);
+        let gr = gradient(p, h) / (4.0 * h);
         let gl = length(gr);
         let wN = clamp(gl * h * 6.0, 0.0, 1.0); // how much a surface this sample is
         let n = -gr / max(gl, 1e-6);
@@ -156,7 +126,8 @@ fn render(pix: vec2u) -> vec3f {
   #include "render/march_surf.wgsl" TC=1e9
   var sh = 1.0;
   if (haveS) { sh = 0.25 + 0.75 * shadow(pS); }
-  return amb + sh * dif + Tr * bg;
+  let g = pow(clamp(amb + sh * dif + Tr * bg, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+  return withForces(pix, g);
 }
 #if STAGE == compute
 
@@ -165,7 +136,7 @@ fn render(pix: vec2u) -> vec3f {
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let W = u32(U.img.x); let H = u32(U.img.y);
   if (gid.x >= W || gid.y >= H) { return; }
-  let g = pow(clamp(render(gid.xy), vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+  let g = render(gid.xy);
   let u = vec3u(round(g * 255.0));
   OUT[gid.y * W + gid.x] = u.x | (u.y << 8u) | (u.z << 16u) | (255u << 24u);
 }
@@ -173,7 +144,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
 #include "render/fullscreen_vs.wgsl"
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  return vec4f(pow(clamp(render(vec2u(pos.xy)), vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), 1.0);
+  return vec4f(render(vec2u(pos.xy)), 1.0);
 }
 #else
 
@@ -182,7 +153,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let W = u32(U.img.x); let H = u32(U.img.y);
   if (gid.x >= W || gid.y >= H) { return; }
-  let g = pow(clamp(render(gid.xy), vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+  let g = render(gid.xy);
   textureStore(OUT, vec2i(gid.xy), vec4f(g, 1.0));
 }
 #endif

@@ -46,10 +46,9 @@ struct Args {
                "  --stats K                     print the objective every K updates\n"
                "  --bench [--block B]           GPU ms per update from timestamp queries, blocks of B updates (default 5)\n"
                "  --profile                     GPU ms per solver phase and renderer stage at the end\n"
-               "  --sparse 0|1                  sparse updates while the state is calm (default 1)\n"
-               "  --coarse-start N              the first N updates at half the resolution (default 200; 0: off)\n"
-               "  --coarse-move N               N updates at half the resolution after a move of the controls (default 100; 0: off)\n"
-               "  --gate G                      relative energy error of the state below which the design moves (default 1e-2)\n"
+               "  --sparse 0|1                  local fine-grid smoothing (default 1)\n"
+               "  --coarse-start N              the first N updates at half the resolution (default 144, 0 disables)\n"
+               "  --coarse-move N               N updates at half the resolution after a move of the controls (default 48; 0: off)\n"
                "  --png FILE                    still of the final design\n"
                "  --video FILE [--fps F] [--realtime] [--timing-runs R] [--orbit] [--ffmpeg PATH]\n"
                "  --size WxH                    image size (default 1280x720)   --look studio|classic\n");
@@ -75,9 +74,8 @@ Args parse(int argc, char** argv) {
     else if (k == "--block") a.benchBlock = std::max(1, std::atoi(next(i)));
     else if (k == "--profile") a.profile = true;
     else if (k == "--sparse") app::demoOptions().sparse = std::atoi(next(i)) != 0;
-    else if (k == "--coarse-start") { app::demoOptions().coarseStart = std::atoi(next(i)); app::demoOptions().coarseStart2 = std::min(app::demoOptions().coarseStart2, app::demoOptions().coarseStart); }
+    else if (k == "--coarse-start") app::demoOptions().coarseStart = std::atoi(next(i));
     else if (k == "--coarse-move") app::demoOptions().coarseOnMove = std::atoi(next(i));
-    else if (k == "--gate") { const double gate = std::atof(next(i)); if (gate > 0) app::demoOptions().gateEnergy = gate; }
     else if (k == "--png") a.png = next(i);
     else if (k == "--video") a.video = next(i);
     else if (k == "--fps") a.fps = std::atoi(next(i));
@@ -153,7 +151,7 @@ int main(int argc, char** argv) {
   if (!sc) usage("unknown scene");
   try {
     app::Gpu gpu = app::createGpu({.verbose = true});
-    topopt::SolverParams params = app::solverParams(*sc);
+    topopt::SolverParams params = app::solverParams(*sc, a.grid.ny);
     if (a.gamma >= 0) params.gamma = a.gamma;
     if (a.loadPad >= 0) params.loadPad = a.loadPad;
     if (a.volPenalty >= 0) params.volPenalty = a.volPenalty;
@@ -218,7 +216,6 @@ int main(int argc, char** argv) {
         timer.end(enc);
         timer.resolve(enc);
         submit(gpu, enc);
-        app::settleDecisions(gpu, solver);
         afterFrame(u, timer.available() ? timer.readMs()[0] : 0.0);
       }
     };

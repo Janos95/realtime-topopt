@@ -9,8 +9,6 @@
 
 namespace topopt {
 
-using Vec3 = std::array<double, 3>;
-
 // Point at parameter u in [0, 1] of the centripetal Catmull-Rom spline (alpha = 0.5) through `points`.
 Vec3 evalCatmullRom(std::span<const Vec3> points, double u);
 

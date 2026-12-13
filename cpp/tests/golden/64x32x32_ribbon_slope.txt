@@ -1,0 +1,3 @@
+hash sloping phi fa361d6f5399256d slots 587ebfe7d338a783 displacement e7553544aa191566
+hash rising phi 7b4c9bbab14034fb slots f19f6213a0a2db34 displacement 6a8ed4340f9763bd
+hash final phi 33f3fb5fff30097f slots 404a40ee867979eb displacement 9643cf6b5f6866a9

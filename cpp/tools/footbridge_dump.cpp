@@ -4,6 +4,7 @@
 //   topopt_footbridge_dump <Lx> <Lz> <ny> <p1z> <p3z> <p2y> <boxcz>
 #include "common/footbridge.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -25,9 +26,14 @@ int main(int argc, char** argv) {
   }
   std::printf("samples");
   for (const auto& p : built.samples) v3(p);
-  const app::LoadGlyph g = app::sampleDistributedLoad(cfg.points, cfg.loadGlyph);
-  std::printf("\nglyph %.17g %.17g\narrows", g.length, g.arrowLen);
-  for (const auto& a : g.arrows) { v3(a.tip); v3(a.tail); std::printf(" %.17g", a.alpha); }
+  double length = 0;
+  for (size_t i = 1; i < built.samples.size(); ++i) {
+    const auto &a = built.samples[i - 1], &b = built.samples[i];
+    length += std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  }
+  const auto& arrow = built.arrows.front();
+  std::printf("\nglyph %.17g %.17g\narrows", length, arrow.tail[1] - arrow.tip[1]);
+  for (const auto& a : built.arrows) { v3(a.tip); v3(a.tail); std::printf(" %.17g", a.alpha); }
   std::printf("\n");
   return 0;
 }

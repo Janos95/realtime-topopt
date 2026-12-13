@@ -1,0 +1,30 @@
+grid 64 32 32
+param coarseStart 60
+param coarseOnMove 16
+param followLoad 1
+param gamma 0.14
+param loadPad 2
+support 0 0 0 0.05 0 0.1
+support 0 0 0.9 0.05 0 1
+support 0.95 0 0 1 0 0.1
+support 0.95 0 0.9 1 0 1
+load 0.5 1 0.5 0.96 0.96 1
+init
+steps 55
+load 0.5 0.875 0.5 0.96 0.96 1
+steps 3
+load 0.5 0.625 0.5 0.96 0.96 1
+steps 3
+hash lowering
+steps 30
+hash settled
+load 0.5 0.6251 0.5 0.96 0.96 1
+steps 1
+hash samePatch
+load 0.5 0.6875 0.5 0.96 0.96 1
+steps 2
+load 0.5 0.8125 0.5 0.96 0.96 1
+steps 2
+hash lifting
+steps 32
+hash final

@@ -1,15 +1,14 @@
 // Studio look. The same volume and the same opacity model as the classic look (extinction sigma * phi^power per cell;
 // gray phi stays semi-transparent haze) lit like a studio shot of a cast or printed part:
 //  - key light with a soft shadow and sky light with ambient occlusion, both from cones traced through a
-//    transmittance pyramid of the volume (built by small prep passes, see occ0.wgsl). The cones start at one point
-//    per pixel, the opacity-weighted mean depth along the ray, and scale the light collected along the ray. Haze
-//    shadows and occludes in proportion to its density, like everything else;
+//    opacity pyramid of the volume (built by small prep passes, see occ0.wgsl). Evaluate lighting once per
+//    pixel with the opacity-weighted gradient and depth. Haze shadows and occludes in proportion to its density;
 //  - GGX specular + diffuse material, a procedural environment (sky gradient, overhead softbox, rim light, floor
 //    bounce) for the ambient light and the reflections;
 //  - a floor that receives the shadow and contact occlusion and runs into the backdrop without a horizon line;
 //  - the opacity is integrated between samples (phi linear along a step), so there is no step banding and the
 //    per-pixel jitter (noise) of the classic look is not needed;
-//  - shading normals from 4-cell voxel means where the surface is broad (no voxel terraces, see surfAt), and normals
+//  - shading normals from 4-cell voxel means where the surface is broad (see shadingNormal), and normals
 //    on material that is cut by a domain face (the outside counts as empty in the gradient);
 //  - AgX tone mapping, a slight vignette, dithering of the 8-bit output, antialiased arrow edges and support hatching.
 // Nothing here changes which phi is shown: no thresholding, cleanup or temporal blending.
@@ -17,52 +16,45 @@
 
 const PI: f32 = 3.14159265;
 const DT: f32 = ${STEP}; // ray step in cells
-struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
-  skip: vec4f, // x: primary empty threshold on the brick value, z: brick edge in cells
-  alo: vec4f, ahi: vec4f, // bounding box of the load arrows; alo.w > 0.5: arrows are shown
-  bd: vec4f,   // brick grid size
-  key: vec4f,  // rgb: key light (irradiance / pi), w: tan of its angular radius
-  sky: vec4f,  // rgb: zenith radiance, w: range of the ambient occlusion
-  hor: vec4f,  // rgb: horizon radiance, w: floor height
-  gnd: vec4f,  // rgb: floor albedo, w: radius of the light pool on the floor
-  alb: vec4f,  // rgb: albedo, w: roughness
-  f0: vec4f,   // rgb: specular reflectance at normal incidence, w: metalness
-  post: vec4f, // exposure, vignette, contrast, saturation
-  misc: vec4f, // x: brightness of the far floor, y: start offset of the cones (cells), z: range of the floor occlusion, w: rim light
-  c0: vec4f,   // rgb: radiance of the unshadowed floor, w: fraction of it that lights the part from below
-  nrm: vec4f,  // x: level of NT for the smooth normals
-  cblo: vec4f, // xyz: clearance box min, w: enabled
-  cbhi: vec4f }; // xyz: clearance box max, w: highlight
-@group(0) @binding(0) var<uniform> U: Uni;
-@group(0) @binding(1) var T: texture_3d<f32>;
-@group(0) @binding(2) var SM: sampler;
-@group(0) @binding(4) var<storage, read> BR: array<u32>;
+#include "render/view.wgsl" STUDIO=1
 #if USES_OC
 @group(0) @binding(5) var OC: texture_3d<f32>;
 #endif
 #if SMOOTH_NORMALS
 @group(0) @binding(6) var NT: texture_3d<f32>;
 #endif
-// Shading normal (xyz) and how much of a surface the point is (w; haze: 0) from the gradient gr of the display volume.
-// The gradient over +-2 cells follows the voxel terraces of a surface that lies at a shallow angle to the grid, and
-// its length changes quickly across the interface; the gradient of the 4-cell voxel means (NT) does neither. NT is
-// used where it is strong (broad surfaces) and the fine gradient where NT cancels (features of a few cells).
-fn surfAt(p: vec3f, gr: vec3f) -> vec4f {
-  let gl = length(gr);
-  let nf = -gr / max(gl, 1e-6);
-  let wf = clamp(gl * U.light.w * 6.0, 0.0, 1.0);
+// Outward normal, fading to zero in haze. Delta is the difference of phi across +/-2 cells. The gradient of
+// 4-cell voxel means (NT) smooths the terraces on oblique surfaces but can cancel on thin features.
+fn shadingNormal(p: vec3f, delta: vec3f) -> vec3f {
+  let size = length(delta);
+  if (size < 1e-5) { return vec3f(0.0); }
+  let fine = -delta / size;
+  let weight = min(1.0, size * 1.5);
 #if SMOOTH_NORMALS
-  let c = textureSampleLevel(NT, SM, p / vec3f(U.eye.w, 1.0, U.fw.w), U.nrm.x).rgb;
+  // Average the smooth normals over one 4-cell voxel, just outside
+  // the surface. At the centre of a thin plate opposing faces cancel.
+  let h = U.light.w;
+  let extent = vec3f(U.eye.w, 1.0, U.fw.w);
+  let centre = p + fine * (2.4 * h);
+  var c = vec3f(0.0);
+  for (var i = 0u; i < 8u; i++) {
+    let corner = vec3f(vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u));
+    let q = centre + (corner - 0.5) * (4.0 * h);
+    c += textureSampleLevel(NT, SM, q / extent, U.nrm.x).rgb;
+  }
+  c *= 0.125;
   let l = length(c);
-  let sc = smoothstep(${NORMAL_LO}, ${NORMAL_HI}, l) * smoothstep(0.02, 0.1, wf);
-  let m = mix(nf, -c / max(l, 1e-5), sc);
-  return vec4f(m / max(length(m), 1e-5), max(wf, sc));
+  let sc = smoothstep(${NORMAL_LO}, ${NORMAL_HI}, l) * smoothstep(0.02, 0.1, weight);
+  // Keep the local normal on flat faces even over a support.
+  let a = abs(fine);
+  let flat = smoothstep(0.5, 0.66, size) * smoothstep(0.993, 0.9999, max(a.x, max(a.y, a.z)));
+  let m = mix(fine, -c / max(l, 1e-5), sc * (1.0 - flat));
+  return m * (max(weight, sc) / max(length(m), 1e-5));
 #else
-  return vec4f(nf, wf);
+  return fine * weight;
 #endif
 }
-fn volAt(p: vec3f) -> vec4f { return textureSampleLevel(T, SM, p / vec3f(U.eye.w, 1.0, U.fw.w), 0.0); }
+
 fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
   let inv = 1.0 / d;
   let a = (lo - o) * inv; let b = (hi - o) * inv;
@@ -88,7 +80,6 @@ fn shadeClearBox(p: vec3f, t: f32, pixA: f32, back: bool) -> vec4f {
   return vec4f(col, a);
 }
 fn brickAt(c: vec3i, bd: vec3i) -> f32 { return f32(BR[u32((c.z * bd.y + c.y) * bd.x + c.x)] & 255u); }
-#include "render/sdf.wgsl"
 
 fn hash12(p: vec2u, s: u32) -> f32 {
   var h = (p.x * 0x9E3779B1u) ^ (p.y * 0x85EBCA77u) ^ (s * 0xC2B2AE3Du);
@@ -132,30 +123,40 @@ fn shade(n: vec3f, wN: f32, v: vec3f, y: f32, alb: vec3f, f0: vec3f, rough: f32,
   return o;
 }
 #if USES_OC
+#include "render/opacity.wgsl"
 
-// Fraction of the light inside a cone (apex p, axis dir, k = 2 tan(half-angle)) that is not blocked by the volume.
-// One sample per step; a step is as long as the cone is wide there and reads the pyramid level whose voxels have
-// that size, so each sample accounts for one voxel along the axis. The steps are laid out from the far end (where
-// the cone leaves the domain, or 'range') towards the apex, and the one step that is cut at the near end (the apex,
-// or where the cone enters the domain) reads a voxel of its own length: cutting a coarse step in any cruder way
-// shows as ripples in the shadow. Occluders fade out towards 'range'.
-fn cone(p: vec3f, dir: vec3f, k: f32, tmin: f32, range: f32) -> f32 {
+// March from the far end toward the apex, shortening the final step at
+// the boundary. Spread gives step length and filter width per unit distance.
+fn cone(p: vec3f, dir: vec3f, spread: vec2f, range: f32, floorShadow: bool) -> f32 {
+  let k = spread.x;
   let ext = vec3f(U.eye.w, 1.0, U.fw.w); let h = U.light.w;
   let dg = select(dir, vec3f(1e-6), abs(dir) < vec3f(1e-6));
-  let bh = boxHit(p, dg, vec3f(0.0), ext);
-  let t0 = max(bh.x, tmin);
+  // A floor shadow extends past the projection of the voxel box by the
+  // radius of the light cone. Sample that margin with a transparent border.
+  let reach = min(range, (1.0 - p.y) / max(dir.y, 0.01));
+  let margin = select(0.0, 0.65 * min(1.0, k * reach), floorShadow);
+  let edge = vec3f(margin, 0.0, margin);
+  let bh = boxHit(p, dg, -edge, ext + edge);
+  let t0 = bh.x;
   var t = min(bh.y, range); // far end of the current step
-  let w = dir * dir;
   let g = k / (1.0 + 0.5 * k); // step length / far end, from: length = k * distance of the step's centre
   var tr = 1.0;
   for (var i = 0; i < 48; i++) {
     if (t - t0 < 1e-3 * h) { break; }
     let dm = max(2.0 * h, g * t);
     let st = min(dm, t - t0);
-    let vx = max(st, 2.0 * h); // voxel size read by this step
     let tm = t - 0.5 * st;
-    var tv = dot(textureSampleLevel(OC, SM, (p + tm * dir) / ext, log2(vx / (2.0 * h))).rgb, w);
-    if (st < vx) { tv = pow(tv, st / vx); }
+    let vx = max(2.0 * h, min(st, spread.y * tm));
+    let q = p + tm * dir;
+    let a = opacityAt(textureSampleLevel(OC, SM, q / ext, log2(vx / (2.0 * h))));
+    // Attenuate after filtering. A sheet crossing two voxels must not
+    // cast two opaque shadows. Sublinear growth keeps wide cones soft.
+    var tv = 1.0 / (1.0 + a * sqrt(st / h));
+    if (floorShadow) {
+      let distance = min(q.xz, ext.xz - q.xz);
+      let coverage = smoothstep(vec2f(-0.65), vec2f(0.65), distance / dm);
+      tv = mix(1.0, tv, coverage.x * coverage.y);
+    }
     let f = tm / range;
     tr *= mix(tv, 1.0, f * f);
     if (tr < 0.004) { break; }
@@ -168,35 +169,37 @@ fn cone(p: vec3f, dir: vec3f, k: f32, tmin: f32, range: f32) -> f32 {
 
 // ambient light at p with normal n relative to the unoccluded value (rgb), and the mean visibility (a)
 fn ambient(p: vec3f, n: vec3f) -> vec4f {
-  let sg = select(-1.0, 1.0, n.z >= 0.0); // orthonormal basis (Duff et al.)
-  let a = -1.0 / (sg + n.z); let b = n.x * n.y * a;
-  let t1 = vec3f(1.0 + sg * n.x * n.x * a, sg * b, -sg * n.x); let t2 = vec3f(b, sg + n.y * n.y * a, -n.y);
+  // Rotate the camera basis onto the visible hemisphere without a seam
+  // at n.z = 0. The view-facing normal keeps the denominator positive.
+  let h = (n - U.fw.xyz) / max(1.0 - dot(n, U.fw.xyz), 1e-4);
+  let t1 = U.rt.xyz - h * dot(n, U.rt.xyz);
+  let t2 = U.up.xyz - h * dot(n, U.up.xyz);
   var cs = array<vec4f, ${AO}>(${CONES});
   var num = vec3f(0.0); var den = vec3f(0.0); var vis = 0.0;
   for (var i = 0; i < ${AO}; i++) {
     let c = cs[i];
     let dir = c.x * t1 + c.y * t2 + c.z * n;
     let e = c.w * envD(dir, p.y);
-    let tr = cone(p, dir, ${CONE_K}, 0.0, U.sky.w);
+    // A trilinear mip fetch reaches beyond its nominal voxel. With wide
+    // grazing cones it otherwise samples the plate behind the starting
+    // point, making the whole face flash as it crosses mip boundaries.
+    let tr = cone(p, dir, vec2f(${CONE_K}, 0.28), U.sky.w, false);
     num += tr * e; den += e; vis += c.w * tr;
   }
   return vec4f(num / max(den, vec3f(1e-5)), vis);
 }
-// Sky visibility of a floor point: one cone up and four tilted outwards. Outside of the domain's footprint the cones
-// start at the nearest footprint point and the occlusion fades with the distance (a cone that starts next to the
-// domain would miss it, which leaves a hard edge along the footprint).
-fn floorAO(pg: vec3f) -> f32 {
-  let ext = vec3f(U.eye.w, 1.0, U.fw.w);
-  let q = clamp(pg.xz, vec2f(0.0), ext.xz);
-  let fd = 1.0 - length(pg.xz - q) / (0.5 * U.misc.z);
+// Sky visibility at the actual floor point, including outside the footprint. The same transparent border as
+// for the key light lets the tilted cones see past the edge of the domain without a seam.
+fn floorAO(p: vec3f) -> f32 {
+  let q = clamp(p.xz, vec2f(0.0), vec2f(U.eye.w, U.fw.w));
+  let fd = 1.0 - smoothstep(0.1, 0.7, length(p.xz - q) / U.misc.z);
   if (fd <= 0.0) { return 1.0; }
-  let p = vec3f(q.x, pg.y, q.y);
-  var v = 0.36 * cone(p, vec3f(0.0, 1.0, 0.0), 1.2, 0.0, U.misc.z);
-  v += 0.16 * cone(p, vec3f(0.5657, 0.6, 0.5657), 1.2, 0.0, U.misc.z);
-  v += 0.16 * cone(p, vec3f(-0.5657, 0.6, 0.5657), 1.2, 0.0, U.misc.z);
-  v += 0.16 * cone(p, vec3f(0.5657, 0.6, -0.5657), 1.2, 0.0, U.misc.z);
-  v += 0.16 * cone(p, vec3f(-0.5657, 0.6, -0.5657), 1.2, 0.0, U.misc.z);
-  return mix(1.0, v, fd * fd);
+  var v = 0.36 * cone(p, vec3f(0.0, 1.0, 0.0), vec2f(1.2), U.misc.z, true);
+  v += 0.16 * cone(p, vec3f(0.5657, 0.6, 0.5657), vec2f(1.2), U.misc.z, true);
+  v += 0.16 * cone(p, vec3f(-0.5657, 0.6, 0.5657), vec2f(1.2), U.misc.z, true);
+  v += 0.16 * cone(p, vec3f(0.5657, 0.6, -0.5657), vec2f(1.2), U.misc.z, true);
+  v += 0.16 * cone(p, vec3f(-0.5657, 0.6, -0.5657), vec2f(1.2), U.misc.z, true);
+  return mix(1.0, v, fd);
 }
 #endif
 fn backdrop(o: vec3f, d: vec3f) -> vec3f {
@@ -209,7 +212,7 @@ fn backdrop(o: vec3f, d: vec3f) -> vec3f {
     let pool = mix(U.misc.x, 1.0, 1.0 / (1.0 + r * r * r * r));
     var sh = 1.0; var ao = 1.0;
 #if SHADOWS
-    sh = cone(pg, L, 2.0 * U.key.w, 0.0, 1e9);
+    sh = cone(pg, L, vec2f(2.0 * U.key.w), 1e9, true);
 #endif
 #if AO
     ao = floorAO(pg);
@@ -242,21 +245,9 @@ fn render(pix: vec2u) -> vec3f {
   let L = U.light.xyz;
   let ext = vec3f(U.eye.w, 1.0, U.fw.w);
   let pixA = 2.0 * U.up.w / U.img.y; // angle of one pixel
-  // arrows: sphere trace, only for rays that reach the arrows' bounding box
-  // (a ray that passes within a pixel of an arrow covers it partly: antialiased edges)
-  var tA = 1e9; var aA = 0.0;
-  let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = max(ab.x - 0.01, 0.0); var best = 1e9; var tb = 0.0;
-    for (var k = 0; k < 160; k++) {
-      let dd = sdArrows(o + t * d);
-      if (dd < 0.0005) { tA = t; aA = 1.0; break; }
-      if (dd < best * t) { best = dd / t; tb = t; }
-      t += dd; if (t > ab.y + 0.05) { break; }
-    }
-    if (aA == 0.0 && best < pixA) { tA = tb; aA = 1.0 - best / pixA; } }
   // supports (clamped regions)
   var tW = 1e9;
-  for (var k = 0; k < i32(U.load2.z); k++) {
+  for (var k = 0; k < i32(U.counts.z); k++) {
     let sh = boxHit(o, d, U.slo[k].xyz, U.shi[k].xyz);
     if (sh.y > sh.x && sh.x < tW) { tW = sh.x; }
   }
@@ -270,10 +261,9 @@ fn render(pix: vec2u) -> vec3f {
   let h = U.light.w;
   let dt = DT * h;
   var Tr = 1.0;
-  // light collected along the ray, split by what scales it later: sky (occlusion), key (shadow), reflections, unlit
-  var cAmb = vec3f(0.0); var cDir = vec3f(0.0); var cEnv = vec3f(0.0); var cFlat = vec3f(0.0);
-  var gAcc = vec3f(0.0); var tAcc = 0.0; var wAcc = 0.0; // opacity-weighted gradient and depth
-  var wallDone = false; var arrowDone = false; var c0Done = false; var c1Done = false;
+  var cFlat = vec3f(0.0); // supports and clearance box
+  var delta = vec3f(0.0); var tAcc = 0.0; var wAcc = 0.0; // opacity-weighted gradient and depth
+  var wallDone = false; var c0Done = false; var c1Done = false;
 #if JITTER
   let t0 = bh.x + fract(52.9829189 * fract(dot(vec2f(pix), vec2f(0.06711056, 0.00583715)))) * dt;
 #else
@@ -283,7 +273,7 @@ fn render(pix: vec2u) -> vec3f {
   var nS = 0;
   if (tEnd > t0) { nS = i32(ceil((tEnd - t0) / dt)); }
   var k = 0; var done = false;
-  var kp = -9; var php = 0.0; var fp = 0.0; var gp = vec3f(0.0); // previous sample (for the integral over the step)
+  var kp = -9; var php = 0.0; var fp = 0.0; // previous sample (for the integral over the step)
   if (nS > 0) {
     let bs = U.skip.z * h;
     let bd = vec3i(U.bd.xyz);
@@ -308,36 +298,24 @@ fn render(pix: vec2u) -> vec3f {
       #include "render/studio_surf.wgsl" TC=t
       if (Tr < 0.004) { done = true; break; }
       let p = o + t * d;
-      let vs = volAt(p);
-      let ph = vs.a;
+      let ph = phiAt(p);
       // optical depth of the step that ends at this sample: sigma * mean of phi^power, with phi linear between
       // the two samples (exact integral); a point sample after skipped bricks
       let f1 = pow(ph, U.img.w + 1.0);
       var m = f1 / max(ph, 1e-6);
-      var gc = vs.rgb;
 #if PREINT
       if (kp == k - 1) {
         let dp = ph - php;
         if (abs(dp) > 0.004) { m = (f1 - fp) / ((U.img.w + 1.0) * dp); } else { m = 0.5 * (m + fp / max(php, 1e-6)); }
-        gc = 0.5 * (gc + gp);
       }
-      kp = k; php = ph; fp = f1; gp = vs.rgb;
+      kp = k; php = ph; fp = f1;
 #endif
       let tau = U.img.z * m * DT;
       if (tau > 1e-4) {
         let a = 1.0 - exp(-tau);
-        // gradient of the display volume (stored: 128 + 255 (phi(p + 2h) - phi(p - 2h)) / 2); outward normal = -gradient
-        let gr = (gc * 2.0 - vec3f(256.0 / 255.0)) / (4.0 * h);
         let w = Tr * a;
-        if (dot(gr, gr) * h * h < 1e-5) { // haze (no gradient): scatters the same in all directions, no reflections
-          let kd = U.alb.rgb * (1.0 - U.f0.w);
-          cAmb += w * kd * (0.5 * (floorGlow(p.y) + ambUp())); cDir += w * U.key.rgb * (0.5 * kd);
-        } else {
-          let sf = surfAt(p, gr);
-          let lit = shade(sf.xyz, sf.w, -d, p.y, U.alb.rgb, U.f0.rgb, U.alb.w, U.f0.w);
-          cAmb += w * lit.amb; cDir += w * lit.dir; cEnv += w * lit.env;
-        }
-        gAcc += w * gr; tAcc += w * (t - 0.5 * dt); wAcc += w;
+        delta += w * gradient(p - (0.5 * dt) * d, h);
+        tAcc += w * (t - 0.5 * dt); wAcc += w;
         Tr *= 1.0 - a;
         if (Tr < 0.004) { // surfaces before the next lattice sample, then stop
           #include "render/studio_surf.wgsl" TC=select(1e9, t0 + f32(k + 1) * dt, k + 1 < nS)
@@ -351,17 +329,18 @@ fn render(pix: vec2u) -> vec3f {
   #include "render/studio_surf.wgsl" TC=1e9
   var col = cFlat;
   if (wAcc > 0.002) {
-    // One shading point per pixel for the shadow and the occlusion: the opacity-weighted mean depth. On a surface
+    // One shading point per pixel for the material and lighting: the opacity-weighted mean depth. On a surface
     // that is the surface; in haze the middle of what is visible. (The depth where the transmittance crosses 1/2
     // would jump wherever a thin layer in front of something reaches 50% opacity.)
     let ps = o + (tAcc / wAcc) * d;
-    let sf = surfAt(ps, gAcc / wAcc);
-    let nm = mix(-d, sf.xyz, sf.w); // haze has no normal: face the viewer
-    let n = select(-d, nm / max(length(nm), 1e-5), length(nm) > 1e-3);
+    let mean = shadingNormal(ps, delta / wAcc);
+    let weight = min(1.0, length(mean)); // aligned normals give a surface, haze scatters in all directions
+    // At a silhouette the filtered normal may point away. Keep it just inside the visible hemisphere.
+    let n = normalize(mean - d * max(0.12 + dot(d, mean), 0.0));
     let p = ps + n * (U.misc.y * h);
     var sh = 1.0; var am = vec4f(1.0);
 #if SHADOWS
-    sh = cone(p, L, 2.0 * U.key.w, 0.0, 1e9);
+    sh = cone(p, L, vec2f(2.0 * U.key.w), 1e9, false);
 #endif
 #if AO
     am = ambient(p, n);
@@ -372,7 +351,8 @@ fn render(pix: vec2u) -> vec3f {
 #endif
     // occlusion of the reflections (Lagarde)
     let so = clamp(pow(max(dot(n, -d), 0.0) + am.a, exp2(-16.0 * U.alb.w - 1.0)) - 1.0 + am.a, 0.0, 1.0);
-    col += cAmb * am.rgb + cDir * sh + cEnv * so;
+    let lit = shade(n, weight, -d, ps.y, U.alb.rgb, U.f0.rgb, U.alb.w, U.f0.w);
+    col += wAcc * (lit.amb * am.rgb + lit.dir * sh + lit.env * so);
   }
   if (Tr > 0.004) { col += Tr * backdrop(o, d); }
   let vg = 1.0 - U.post.y * smoothstep(0.45, 1.3, length(vec2f(uv.x, uv.y * U.img.y / U.img.x)));
@@ -380,7 +360,7 @@ fn render(pix: vec2u) -> vec3f {
 #if DITHER
   g = clamp(g + vec3f((hash12(pix, 1u) + hash12(pix, 2u) - 1.0) / 255.0), vec3f(0.0), vec3f(1.0));
 #endif
-  return g;
+  return withForces(pix, g);
 }
 #if STAGE == compute
 

@@ -1,6 +1,5 @@
 grid 64 32 32
 param sparse 1
-param sparseMaxActive 1
 param gamma 0.14
 param volPenalty 36
 param f16Krylov 0

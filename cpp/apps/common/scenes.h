@@ -4,6 +4,9 @@
 #include "common/footbridge.h"
 #include "topopt/topopt.h"
 
+#include <algorithm>
+#include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,7 +19,7 @@ struct Scene {
   topopt::Load load;        // patch load (not used by the footbridge)
   double gamma = 0.35;      // perimeter weight tuned for the scene
   double volPenalty = 36;
-  int loadPad = 0;          // cells of solid pad under the patch load (0: none)
+  double deckThickness = 0; // depth below a load on the upper surface, in domain units
   topopt::Camera cam;       // start view
 };
 
@@ -35,13 +38,13 @@ inline const std::vector<Scene>& scenes(double Lx = 2, double Lz = 1) {
   auto cam = [](double el, double dist) { topopt::Camera c; c.az = 0.75; c.el = el; c.dist = dist; c.fov = 32; return c; };
   const FootbridgeConfig fb = defaultFootbridgeConfig(Lx, Lz);
   all = {
-      {"base", "Cantilever", false, {{{0, 0, 0, 0, 1, 1}}}, {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.35, 36, 0, cam(0.36, 3.1)},
+      {"base", "Cantilever", false, {{{0, 0, 0, 0, 1, 1}}}, {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.43, 36, 0, cam(0.36, 3.1)},
       {"corners", "Four corner supports", false,
        corners4([](bool a, bool b) { return std::array<double, 6>{0, a ? 0.82 : 0, b ? 0.82 : 0, 0, a ? 1 : 0.18, b ? 1 : 0.18}; }),
        {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.18, 36, 0, cam(0.36, 3.1)},
       {"deck", "Bridge deck", false,
        corners4([](bool a, bool b) { return std::array<double, 6>{a ? 0.95 : 0, 0, b ? 0.9 : 0, a ? 1 : 0.05, 0, b ? 1 : 0.1}; }),
-       {0.5, 1, 0.5, 0.96, 0.96, 1}, 0.14, 36, 2, cam(0.30, 3.8)},
+       {0.5, 1, 0.5, 0.96, 0.96, 1}, 0.14, 36, 1.0 / 64, cam(0.30, 3.8)},
       {"footbridge", "Footbridge", true, fb.supports, {}, fb.gamma, fb.volPenalty, 0, fb.cam},
   };
   return all;
@@ -52,81 +55,42 @@ inline const Scene* findScene(const std::string& key) {
   return nullptr;
 }
 
-// Solver options that the demos share; a frontend sets them (command line, URL) before it creates a solver.
-struct DemoOptions {
-  bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
-  int coarseStart = 200;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
-  // Coarse phases that last until the coarse grid's objective stands still (SolverParams::coarseAdaptTol; coarseStart
-  // and coarseOnMove are then the longest ones). Off: the coarse grid keeps finding layouts with a lower objective
-  // for a long time (340 updates in the opening of the cantilever), but they have fewer members than the full
-  // grid's. With 5e-4 the sessions take 20 to 30% less GPU time and settle up to 1% lower, and the cantilever has
-  // three holes instead of five.
-  double coarseAdaptTol = 0;
-  int coarseAdaptMinStart = 100, coarseAdaptMinMove = 60;  // the shortest opening / phase after a move
-  // Of those, at a quarter of the resolution (SolverParams::coarseStart2). Off: it reaches the same objective sooner
-  // (and settles about 1% lower), but its designs are visibly simpler than those of an opening at half the resolution.
-  int coarseStart2 = 0;
-  // Updates at half the resolution after the last move of the load or the regions (SolverParams::coarseOnMove): the
-  // coarse grid follows the drag and takes the first 40 updates of the rearrangement, the full grid decides the
-  // layout. More of them reach a given objective sooner (with 100 the sessions take 5 to 20% less GPU time, with 200
-  // the deck is at J = 4.31 one second after its load drag instead of three), but then the layout is the
-  // half-resolution grid's, which has fewer members: from 60 on the deck's two arches come out unequal.
-  int coarseOnMove = 40;
-  int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
-  bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
-  double coarseVoidStrip = 4; // the void beside a ribbon on the coarse grid, in its cells (SolverParams::coarseVoidStrip)
-  bool deferShow = true;      // the frontends call Solver::encodeShow once per frame (SolverParams::deferShow)
-  // While a coarse grid runs, the picture is its design interpolated linearly between the coarse cell centres
-  // (SolverParams::coarseShowLinear; the owner's decision of 2026-12-11: that is an honest display of the coarse
-  // iterate). false: every coarse cell as its eight cells, which looks ribbed (the page: ?coarseview=blocks).
-  bool coarseShowLinear = true;
-  // Sparse updates (SolverParams::sparsePeriod, sparseRebuild, sparseCalm). Large moves of the design happen on the
-  // coarse grid now, so the full grid's sparse updates can be used more freely than the library's defaults do: a
-  // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
-  int sparsePeriod = 16, sparseRebuild = 4;
-  // The active set reaches one brick (4 cells) beyond the bricks that hold material instead of two
-  // (SolverParams::sparseRings): the design moves by less than a cell per update and the set is rebuilt every 4th.
-  int sparseRings = 1;
-  double sparseCalm = 1.0;
-  // A sparse update that leaves the gate closed by a factor of at most 4 is followed by another sparse update (one
-  // more state step on the active tiles), twice in a row at most, before dense updates take over
-  // (SolverParams::sparseStay).
-  double sparseStay = 4;
-  // The active set is also rebuilt when a sparse state step finds its direction more than 20 times as stiff as its
-  // residual says (2 to 8 is normal): the sign that the design has reached the edge of the set
-  // (SolverParams::sparseRebuildRatio).
-  double sparseRebuildRatio = 20;
-  // In sparse updates the first coarse level holds its nodes outside the active set too, like the full grid does
-  // (SolverParams::sparseCoarseMasks): the multigrid correction then fits the problem that the sparse state step
-  // solves, and the gate closes a third to half as often after a hand-back.
-  int sparseCoarseMasks = 1;
-  // While the state's energy error is below a twentieth of the gate's tolerance, only every third update on the
-  // full grid has a state step (SolverParams::stateEvery, stateSkipTol).
-  int stateEvery = 3;
-  // The design moves while the relative energy error of the state is below this (SolverParams::gateEnergy). The
-  // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
-  // step or a move of the load, and the designs it settles into are equivalent.
-  double gateEnergy = 1e-2;
-  // In the eight updates of the half-resolution grid after a move of the controls, the design moves only below a
-  // tenth of that error, and such an update takes up to four CG steps to get there (SolverParams::gateOnMove): at
-  // 1e-2 the design steps of a drag answer to the state's error after every move, and the thin members flicker.
-  double gateOnMove = 1e-3;
-};
-inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
+// Keep the whole force patch inside the design domain, also on deep sweeps.
+inline bool moveLoad(topopt::Load& load, const Vec3& point, const topopt::Grid& grid) {
+  const double rx = load.w / 2;
+  const double rz = load.wz < 0 ? rx * grid.lx() / grid.lz() : load.wz / 2;
+  const double x = std::clamp(point[0] / grid.lx(), rx, 1 - rx);
+  const double y = std::clamp(point[1], 0.02, 1.0);
+  const double z = std::clamp(point[2] / grid.lz(), rz, 1 - rz);
+  if (load.cx == x && load.cy == y && load.cz == z) return false;
+  load.cx = x; load.cy = y; load.cz = z;
+  return true;
+}
 
-// Solver parameters of a scene. The footbridge needs f32 work vectors in the state solver, so it cannot share a
-// solver with the other scenes (f16Krylov is fixed at construction).
-inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p = {}) {
-  p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
-  p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
-  p.coarseStart2 = demoOptions().coarseStart2; p.coarseOnMove = demoOptions().coarseOnMove;
-  p.coarseAdaptTol = demoOptions().coarseAdaptTol; p.coarseAdaptMinStart = demoOptions().coarseAdaptMinStart; p.coarseAdaptMinMove = demoOptions().coarseAdaptMinMove;
-  p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
-  p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow; p.coarseShowLinear = demoOptions().coarseShowLinear;
-  p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
-  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRebuildRatio = demoOptions().sparseRebuildRatio;
-  p.sparseCoarseMasks = demoOptions().sparseCoarseMasks; p.sparseRings = demoOptions().sparseRings;
-  p.gateEnergy = demoOptions().gateEnergy; p.gateOnMove = demoOptions().gateOnMove;
+// Frontends can override these defaults before starting a scene.
+inline topopt::SolverParams& demoOptions() {
+  static auto options = [] {
+    topopt::SolverParams p;
+    p.coarseStart = 144;
+    p.coarseOnMove = 48;
+    p.coarseVoidStrip = 4;
+    p.followLoad = true;
+    p.deferShow = true;
+    p.sparse = true;
+    p.stateEvery = 5;
+    return p;
+  }();
+  return options;
+}
+
+inline topopt::SolverParams solverParams(const Scene& sc, uint32_t ny) {
+  auto p = demoOptions();
+  p.gamma = sc.gamma;
+  p.volPenalty = sc.volPenalty;
+  if (sc.deckThickness > 0) {
+    p.loadPad = std::max(2, int(std::round(sc.deckThickness * ny)));
+    p.surfacePad = true;
+  }
   return p;
 }
 
@@ -134,29 +98,59 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
 struct FootbridgeState {
   FootbridgeConfig cfg;
   std::vector<Vec3> samples;  // deck centerline
-  LoadGlyph glyph;
+  std::vector<topopt::LoadArrow> arrows;
   std::vector<topopt::Primitive> prims;
   void rebuild(uint32_t ny) {
     FootbridgePrimitives b = buildFootbridgePrimitives(cfg, ny);
     prims = std::move(b.prims);
     samples = std::move(b.samples);
-    glyph = sampleDistributedLoad(cfg.points, cfg.loadGlyph);
+    arrows = std::move(b.arrows);
   }
-  // the handles' limits (as on the page)
-  void movePoint(size_t i, const Vec3& p, double Lx, double Lz) {
-    cfg.points[i] = {std::min(Lx - 0.16, std::max(0.16, p[0])), std::min(0.98, std::max(0.24, p[1])), std::min(Lz - 0.16, std::max(0.16, p[2]))};
-  }
-  void moveBox(const Vec3& p, double Lx, double Lz) {
-    cfg.clearBox.cx = std::min(Lx - 0.25, std::max(0.25, p[0]));
-    cfg.clearBox.cy = std::min(0.75, std::max(cfg.clearBox.sy / 2, p[1]));
-    cfg.clearBox.cz = std::min(Lz + 0.75, std::max(-0.55, p[2]));
+  // A negative index selects the clearance box. Ignore motion against a stop.
+  bool move(int index, const Vec3& p, const topopt::Grid& grid) {
+    if (index < 0) {
+      auto& b = cfg.clearBox;
+      const Vec3 old{b.cx, b.cy, b.cz};
+      b.cx = std::clamp(p[0], 0.25, grid.lx() - 0.25);
+      b.cy = std::clamp(p[1], b.sy / 2, 0.75);
+      b.cz = std::clamp(p[2], -0.55, grid.lz() + 0.75);
+      return old != Vec3{b.cx, b.cy, b.cz};
+    }
+    // Keep the span ordered, including after dragging past the next handle.
+    const size_t i = size_t(index);
+    if (!i || i + 1 >= cfg.points.size()) return false;
+    const Vec3 old = cfg.points[i];
+    const double gap = 0.08 * grid.lx();
+    cfg.points[i] = {std::clamp(p[0], cfg.points[i - 1][0] + gap, cfg.points[i + 1][0] - gap),
+                     std::clamp(p[1], 0.24, 0.98), std::clamp(p[2], 0.16, grid.lz() - 0.16)};
+    return old != cfg.points[i];
   }
   topopt::ViewExtras viewExtras(bool highlight) const {
     topopt::ViewExtras e;
     e.loadArrows = false;
+    e.arrows = arrows;
     if (cfg.clearBox.enabled) e.clearBox = topopt::ViewExtras::Box{cfg.clearBox.lo(), cfg.clearBox.hi(), highlight};
     return e;
   }
 };
+
+// Switching scenes reuses the solver's buffers and compiled pipelines.
+inline void startScene(topopt::Solver& solver, const Scene& scene, topopt::Load& load, std::optional<FootbridgeState>& fb) {
+  solver.setParams(solverParams(scene, solver.grid().ny));
+  solver.setScene(scene.supports);
+  load = scene.load;
+  if (scene.footbridge) {
+    const auto grid = solver.grid();
+    fb.emplace();
+    fb->cfg = defaultFootbridgeConfig(grid.lx(), grid.lz());
+    fb->rebuild(grid.ny);
+    solver.setPrimitives(fb->prims, {.ribbonLoad = true, .totalF = fb->cfg.totalF});
+  } else {
+    fb.reset();
+    solver.clearRegions();
+    solver.setLoad(load);
+  }
+  solver.init();
+}
 
 }  // namespace app

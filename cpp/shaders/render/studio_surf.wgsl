@@ -1,12 +1,12 @@
-// composite the supports / arrows / clearance box that lie before the next volume sample at tc
+// composite the supports / clearance box that lie before the next volume sample at tc
 {
     let tc = ${TC};
-    if (!c0Done && tC0 < 1e8 && tC0 <= min(tc, min(tW, tA))) {
+    if (!c0Done && tC0 < 1e8 && tC0 <= min(tc, tW)) {
       c0Done = true;
       let cb = shadeClearBox(o + tC0 * d, tC0, pixA, false);
       cFlat += Tr * cb.a * cb.rgb; Tr *= 1.0 - cb.a;
     }
-    if (!wallDone && tW < 1e8 && tW <= min(tc, tA)) {
+    if (!wallDone && tW < 1e8 && tW <= tc) {
       wallDone = true;
       let pw = o + tW * d;
       // hatched violet slab; the stripes are box-filtered over the pixel footprint
@@ -17,17 +17,10 @@
       let aw = mix(0.5, 0.9, hatch);
       cFlat += Tr * aw * wc; Tr *= 1.0 - aw;
     }
-    if (!c0Done && tC0 < 1e8 && tC0 <= min(tc, tA)) {
+    if (!c0Done && tC0 < 1e8 && tC0 <= tc) {
       c0Done = true;
       let cb = shadeClearBox(o + tC0 * d, tC0, pixA, false);
       cFlat += Tr * cb.a * cb.rgb; Tr *= 1.0 - cb.a;
-    }
-    if (!arrowDone && tA < 1e8 && tA <= tc) {
-      arrowDone = true;
-      let pa = o + tA * d;
-      let la = shade(arrowNormal(pa), 1.0, -d, pa.y, vec3f(0.80, 0.10, 0.08), vec3f(0.04), 0.4, 0.0);
-      cFlat += Tr * aA * (la.amb + la.dir + la.env);
-      Tr *= 1.0 - aA;
     }
     if (!c1Done && tC1 < 1e8 && tC1 <= tc) {
       c1Done = true;

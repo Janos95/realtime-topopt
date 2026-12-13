@@ -1,0 +1,40 @@
+grid 64 32 32
+param coarseStart 115
+param coarseOnMove 72
+param stateEvery 3
+param sparse 1
+param sparseRings 1
+param gamma 0.35
+param loadPad 0
+param f16Krylov 1
+support 0 0 0 0 1 1
+load 0.92 0.5 0.5 0.06 -1 1
+param followLoad 1
+init
+hash u0000
+steps 100
+hash coarse100
+steps 40
+hash full140
+steps 60
+hash u0200
+load 0.92 0.466667 0.5 0.06 -1 1
+steps 1
+load 0.92 0.433333 0.5 0.06 -1 1
+steps 1
+load 0.92 0.400000 0.5 0.06 -1 1
+steps 1
+load 0.92 0.366667 0.5 0.06 -1 1
+steps 1
+load 0.92 0.333333 0.5 0.06 -1 1
+steps 1
+load 0.92 0.300000 0.5 0.06 -1 1
+steps 1
+hash moved
+steps 60
+hash coarse60
+load 0.92 0.545 0.58 0.06 -1 1
+steps 60
+hash reedited
+steps 40
+hash end

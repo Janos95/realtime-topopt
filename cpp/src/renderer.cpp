@@ -1,15 +1,11 @@
 // Volume renderer: host side. The shaders are cpp/shaders/render/*.wgsl.
 //
-// Volume prep is two compute passes plus a tiny one, with no buffer->texture copy:
-//   pack    reads the solver's phi buffer directly and writes phi as bytes (optionally fused with one round of the
-//           [1 2 1]/4 display blur);
-//   grad    the central difference over +-2 cells is computed once per cell and stored with phi in one rgba8unorm 3D
-//           texture (rgb = difference, a = phi). Trilinear filtering commutes with the difference, so one sample
-//           per ray step returns phi and its gradient;
-//   bricks  max of phi over each 8^3 brick plus a 1-cell halo.
+// One pass packs the phase into a filterable texture for ray marching and
+// four bytes per word for the brick maxima and opacity pyramid.
+// Gradients are only needed along a ray where the phase contributes light.
 // Primary rays step over empty bricks with a 3D DDA; samples stay on the lattice t0 + k*dt, and a skipped sample is
 // one the marcher ignores anyway (optical depth <= 1e-4), so skipping does not change the image.
-// Studio look: a transmittance pyramid (occ0/occN) for the cone-traced shadow and ambient light, and a texture of
+// Studio look: an opacity pyramid (occ0/occN) for the cone-traced shadow and ambient light, and a texture of
 // smooth normals (nt), built by small prep passes after the volume.
 #include "topopt/renderer.h"
 
@@ -33,22 +29,10 @@ namespace {
 
 using V3 = std::array<double, 3>;
 
-// Math.hypot as V8 computes it (scaled Kahan sum), so that the uniforms match the JavaScript renderer bit for bit
-double hypot3(const V3& a) {
-  double m = 0;
-  for (double v : a) m = std::max(m, std::fabs(v));
-  if (m == 0) return 0;
-  double sum = 0, comp = 0;
-  for (double v : a) {
-    const double n = std::fabs(v) / m;
-    const double summand = n * n - comp;
-    const double prelim = sum + summand;
-    comp = (prelim - sum) - summand;
-    sum = prelim;
-  }
-  return std::sqrt(sum) * m;
+V3 normalized(const V3& a) {
+  const double l = std::hypot(a[0], a[1], a[2]);
+  return l > 0 ? V3{a[0] / l, a[1] / l, a[2] / l} : V3{};
 }
-V3 normalized(const V3& a) { const double l = hypot3(a); return {a[0] / l, a[1] / l, a[2] / l}; }
 V3 sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
 
@@ -101,7 +85,7 @@ std::string studioCode(const StudioOptions& F, Stage stage, const char* format =
       list += ")";
     }
     d.set("CONES", list);
-    d.setFloat("CONE_K", 2 * cs.tan);
+    d.setFloat("CONE_K", cs.tan);
   }
   d.set("GROUND", F.ground).set("SHADOWS", F.shadows).set("TONE_AGX", F.agx);
   d.set("JITTER", F.jitter).set("PREINT", F.preint).set("DITHER", F.dither);
@@ -117,7 +101,7 @@ std::string marchCode(const RendererOptions& o, Stage stage, const char* format 
 }
 
 std::string packCode(bool blur) { return wgsl::source("render/pack.wgsl", wgsl::Defines().set("BLUR", blur)); }
-std::string gradCode(bool pad0) { return wgsl::source("render/grad.wgsl", wgsl::Defines().set("PAD0", pad0)); }
+
 std::string blurCode(int axis) { return wgsl::source("render/blur.wgsl", wgsl::Defines().set("AXIS", axis)); }
 
 void validate(Grid g, const RendererOptions& o) {
@@ -130,6 +114,26 @@ void validate(Grid g, const RendererOptions& o) {
 }
 
 }  // namespace
+
+Projection::Projection(const Camera& cam, double width, double height, double lx, double lz) : W(width), H(height) {
+  const Vec3 tgt = cam.target.value_or(Vec3{lx / 2, 0.45, lz / 2});
+  const double radius = cam.dist * std::cos(cam.el);
+  eye = {tgt[0] + radius * std::sin(cam.az), tgt[1] + cam.dist * std::sin(cam.el), tgt[2] + radius * std::cos(cam.az)};
+  fw = normalized(sub(tgt, eye));
+  rt = {std::cos(cam.az), 0, -std::sin(cam.az)};
+  up = cross(rt, fw);
+  t = std::tan((cam.fov != 0 ? cam.fov : 30.0) * 3.141592653589793 / 360);
+}
+
+bool Projection::project(const Vec3& point, Vec3& pixel) const {
+  const Vec3 q = sub(point, eye);
+  auto dot = [&](const Vec3& a) { return q[0] * a[0] + q[1] * a[1] + q[2] * a[2]; };
+  const double z = dot(fw);
+  if (z < 1e-3) return false;
+  const double scale = 0.5 * H / (z * t);
+  pixel = {0.5 * W + scale * dot(rt), 0.5 * H - scale * dot(up), z};
+  return true;
+}
 
 struct Renderer::Impl {
   wgpu::Device device;
@@ -144,12 +148,12 @@ struct Renderer::Impl {
   wgpu::TextureView texView, occView, ntexView, iview;
   wgpu::Sampler sampler;
 
-  wgpu::ComputePipeline pack, grad, bricks, occ0, occN, nt, pipe;
+  wgpu::ComputePipeline pack, bricks, occ0, occN, nt, pipe;
   std::array<wgpu::ComputePipeline, 3> blur;
   std::array<wgpu::Buffer, 2> B;  // ping-pong buffers of the separable blur rounds (smooth >= 2)
   std::array<uint32_t, 3> packGroups{}, occ0Groups{};
   uint32_t blurGroups = 0;
-  wgpu::BindGroup gradBG, bricksBG, occ0BG, bg;
+  wgpu::BindGroup bricksBG, occ0BG, bg;
   std::map<int, wgpu::BindGroup> packBG;                  // by source: 0 = phi, 1 = B[0], 2 = B[1]
   std::map<std::pair<int, int>, wgpu::BindGroup> blurBG;  // by (axis, source)
   std::vector<wgpu::BindGroup> occNBG, ntBG;
@@ -163,7 +167,8 @@ struct Renderer::Impl {
   };
   std::map<wgpu::TextureFormat, StorageTarget> sp;  // encodeToStorage, by storage format
 
-  std::array<float, 144> f{};
+  static constexpr int maxArrows = 32;
+  std::array<float, 136 + 8 * maxArrows> f{};  // render/view.wgsl
   bool haveOccKey = false, occDirty = false;
   double occSigma = 0, occPower = 0;
 
@@ -227,7 +232,7 @@ Renderer::Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& ph
     r.sampler = device.CreateSampler(&sd);
   }
   r.out = gpu::buffer(device, uint64_t(W) * H * 4, BU::Storage | BU::CopySrc, "topopt.render.out");
-  r.U = gpu::buffer(device, 576, BU::Uniform | BU::CopyDst, "topopt.render.view");
+  r.U = gpu::buffer(device, sizeof r.f, BU::Uniform | BU::CopyDst, "topopt.render.view");
   // brick grid: one u32 per brick, low 8 bits = ceil(255 * max of the display volume over the brick + 1-cell halo)
   if (brick) r.bd = {ceilDiv(nx, brick), ceilDiv(ny, brick), ceilDiv(nz, brick)};
   r.BR = gpu::buffer(device, uint64_t(r.bd[0]) * r.bd[1] * r.bd[2] * 4, BU::Storage | BU::CopyDst, "topopt.render.bricks");
@@ -249,9 +254,6 @@ Renderer::Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& ph
     for (int ax = 0; ax < 3; ax++) r.blur[ax] = gpu::computePipeline(device, blurCode(ax), "topopt.render.blur");
     r.blurGroups = uint32_t((N + 255) / 256);
   }
-  // studio: the outside of the domain counts as empty, so cut faces get normals
-  r.grad = gpu::computePipeline(device, gradCode(st), "topopt.render.grad");
-  r.gradBG = bindGroup(device, r.grad, {r.PU, r.VB, r.texView});
   if (brick) {
     r.bricks = gpu::computePipeline(device, wgsl::source("render/bricks.wgsl"), "topopt.render.bricks");
     r.bricksBG = bindGroup(device, r.bricks, {r.PU, r.VB, r.BR});
@@ -259,7 +261,7 @@ Renderer::Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& ph
   r.usesOC = st && (F.shadows || F.ao > 0);
   r.usesNT = st && F.smoothNormals;
   if (r.usesOC || r.usesNT) {
-    // transmittance pyramid for the cone-traced shadow and ambient light: level 0 has 2-cell voxels
+    // opacity pyramid for the cone-traced shadow and ambient light: level 0 has 2-cell voxels
     const std::array<uint32_t, 3> od{nx / 2, ceilDiv(ny, 2), ceilDiv(nz, 2)};
     const uint32_t minDim = std::min({od[0], od[1], od[2]});
     const uint32_t levels = std::max(2u, std::min(7u, uint32_t(std::bit_width(minDim)) - 1));
@@ -273,7 +275,7 @@ Renderer::Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& ph
       return std::array<uint32_t, 3>{ceilDiv(v[0], 4), ceilDiv(v[1], 4), ceilDiv(v[2], 4)};
     };
     wgpu::TextureDescriptor td;
-    td.label = "topopt.render.transmittance";
+    td.label = "topopt.render.opacity";
     td.size = {od[0], od[1], od[2]};
     td.dimension = wgpu::TextureDimension::e3D;
     td.format = wgpu::TextureFormat::RGBA8Unorm;
@@ -332,13 +334,9 @@ std::span<const float> Renderer::viewUniforms() const { return d_->f; }
 
 void Renderer::setView(const Camera& cam, const Load& load, std::span<const Support> supports, const ViewExtras& extras) {
   Impl& r = *d_;
-  const double Lx = r.g.lx(), Lz = r.g.lz(), W = r.o.width, H = r.o.height;
-  const V3 tgt = cam.target ? *cam.target : V3{Lx / 2, 0.45, Lz / 2};
-  const V3 eye{tgt[0] + cam.dist * std::cos(cam.el) * std::sin(cam.az), tgt[1] + cam.dist * std::sin(cam.el),
-               tgt[2] + cam.dist * std::cos(cam.el) * std::cos(cam.az)};
-  const V3 fw = normalized(sub(tgt, eye)), rt = normalized(cross(fw, {0, 1, 0})), up = cross(rt, fw);
-  const double pi = 3.141592653589793;
-  const double t = std::tan((cam.fov != 0 ? cam.fov : 30.0) * pi / 360);
+  const double Lx = r.g.lx(), Lz = r.g.lz();
+  const Projection view(cam, r.o.width, r.o.height, Lx, Lz);
+  const auto& [eye, fw, rt, up, t, W, H] = view;
   const V3 light = normalized({-0.45, 1.0, 0.65});
   const double sigma = cam.sigma, power = cam.power;
   auto& f = r.f;
@@ -351,13 +349,51 @@ void Renderer::setView(const Camera& cam, const Load& load, std::span<const Supp
   set4(8, rt[0], rt[1], rt[2], t * W / H);
   set4(12, up[0], up[1], up[2], t);
   set4(16, light[0], light[1], light[2], 1.0 / r.g.ny);
-  const bool showArrows = extras.loadArrows;
-  const double hx = showArrows ? load.w * Lx / 2 : 0, hz = showArrows ? (load.wz >= 0 ? load.wz * Lz / 2 : hx) : 0;
-  if (showArrows) set4(20, load.cx * Lx, load.cy, load.cz * Lz, hx);
   set4(24, W, H, sigma, power);
   const size_t ns = std::min<size_t>(supports.size(), 6);
-  auto arrows = [](double hh) { return std::max(3.0, std::min(5.0, std::floor(2 * hh / 0.3 + 0.5) + 1)); };  // per axis
-  set4(28, hz, arrows(hz), double(ns), arrows(hx));
+  // Project the forces once. Their silhouettes stay legible as material
+  // grows around a loaded point. Only pixels inside the bounds test them.
+  const double scale = std::max(0.65, H / 720);
+  int count = 0;
+  double left = W, top = H, right = 0, bottom = 0;
+  auto arrow = [&](const Vec3& tip, const Vec3& tail, double opacity) {
+    Vec3 a, b;
+    if (count == Impl::maxArrows || !view.project(tip, a) || !view.project(tail, b)) return;
+    const double dx = b[0] - a[0], dy = b[1] - a[1], length = std::hypot(dx, dy);
+    if (length < 1) return;
+    const double head = std::min(0.42 * length, std::clamp(0.29 * length, 5.0 * scale, 12.0 * scale));
+    const double margin = 0.4 * head + 2;
+    left = std::min(left, std::min(a[0], b[0]) - margin);
+    top = std::min(top, std::min(a[1], b[1]) - margin);
+    right = std::max(right, std::max(a[0], b[0]) + margin);
+    bottom = std::max(bottom, std::max(a[1], b[1]) + margin);
+    set4(136 + 8 * count, a[0], a[1], dx / length, dy / length);
+    set4(140 + 8 * count, length, head, 0.91 * scale, opacity * std::min(1.0, (length - 1) / 6));
+    ++count;
+  };
+  if (extras.loadArrows && load.F != 0) {
+    const double x = load.cx * Lx, z = load.cz * Lz;
+    const double hx = 0.5 * load.w * Lx, hz = load.wz >= 0 ? 0.5 * load.wz * Lz : hx;
+    const double sign = load.F > 0 ? 1 : -1;
+    if (std::max(hx, hz) < 0.15) {
+      // Flank the point with a pair of markers clear of the plane handles.
+      Vec3 center;
+      const double gap = view.project({x, load.cy, z}, center) ? 55 * scale * (2 * t * center[2] / H) : 0;
+      const double span = std::max(gap, std::max(hx, hz));
+      for (double d : {-span, span}) {
+        const Vec3 tip{x + d * rt[0], load.cy + sign * 0.024, z + d * rt[2]};
+        arrow(tip, {tip[0], tip[1] + sign * 0.084, tip[2]}, 0.94);
+      }
+    } else {
+      for (int i : {-1, 0, 1}) for (int j : {-1, 1}) {
+        const Vec3 tip{x + i * 0.80 * hx, load.cy + sign * 0.012, z + j * 0.72 * hz};
+        arrow(tip, {tip[0], tip[1] + sign * 0.106, tip[2]}, 0.88);
+      }
+    }
+  }
+  for (const auto& a : extras.arrows) arrow(a.tip, a.tail, a.alpha * 0.82);
+  set4(20, left, top, right, bottom);
+  set4(28, count, 0, double(ns), 0);
   const double pad = 0.006;
   for (size_t k = 0; k < ns; k++) {
     const auto& q = supports[k].rect;
@@ -370,13 +406,7 @@ void Renderer::setView(const Camera& cam, const Load& load, std::span<const Supp
   auto thr = [](double x) { return std::floor(255 * x - 0.5); };
   set4(80, thr(std::pow(1e-4 / (0.3 * sigma), 1 / power)), thr(std::pow(0.002 / (600 * sigma), 1 / power)),
        r.o.brick ? double(r.o.brick) : 1e9, 0);
-  // bounding box of the load arrows (cone radius 0.022, height 0.2 above the load point); w = 1: arrows are shown
-  if (showArrows) {
-    const double ax = std::max(hx, 0.02) + 0.024, az = std::max(hz, 0.02) + 0.024;
-    set4(84, load.cx * Lx - ax, load.cy - 0.002, load.cz * Lz - az, 1);
-    set4(88, load.cx * Lx + ax, load.cy + 0.202, load.cz * Lz + az, 0);
-  }
-  set4(92, r.bd[0], r.bd[1], r.bd[2], 0);
+  set4(84, r.bd[0], r.bd[1], r.bd[2], 0);
   if (r.studio) {
     const StudioOptions& F = r.o.studio;
     const Material& m = F.material;
@@ -386,21 +416,21 @@ void Renderer::setView(const Camera& cam, const Load& load, std::span<const Supp
     f[80] = float(thr(std::pow(1e-4 / (F.step * sigma), 1 / power)));
     const V3 key{F.keyColor[0] * F.key, F.keyColor[1] * F.key, F.keyColor[2] * F.key};
     const V3 &sky = F.sky, &hor = F.horizon, &floor = F.floor;
-    set4(96, key[0], key[1], key[2], F.softness);
-    set4(100, sky[0], sky[1], sky[2], F.aoRange);
-    set4(104, hor[0], hor[1], hor[2], F.groundY);
-    set4(108, floor[0], floor[1], floor[2], F.pool);
-    set4(112, m.albedo[0], m.albedo[1], m.albedo[2], m.rough);
-    set4(116, m.f0[0], m.f0[1], m.f0[2], m.metal);
-    set4(120, cam.exposure.value_or(F.exposure), F.vignette, F.contrast, F.saturation);
-    set4(124, F.far, F.bias, F.groundAoRange, F.rim);
-    set4(132, F.normalLod, 0, 0, 0);
+    set4(88, key[0], key[1], key[2], F.softness);
+    set4(92, sky[0], sky[1], sky[2], F.aoRange);
+    set4(96, hor[0], hor[1], hor[2], F.groundY);
+    set4(100, floor[0], floor[1], floor[2], F.pool);
+    set4(104, m.albedo[0], m.albedo[1], m.albedo[2], m.rough);
+    set4(108, m.f0[0], m.f0[1], m.f0[2], m.metal);
+    set4(112, cam.exposure.value_or(F.exposure), F.vignette, F.contrast, F.saturation);
+    set4(116, F.far, F.bias, F.groundAoRange, F.rim);
+    set4(124, F.normalLod, 0, 0, 0);
     // radiance of the unshadowed floor: albedo * (key * cos + sky light from above)
     V3 c0;
     for (int i = 0; i < 3; i++) c0[i] = floor[i] * (key[i] * L3[1] + 0.5 * (sky[i] + hor[i]));
-    set4(128, c0[0], c0[1], c0[2], F.bounce);
+    set4(120, c0[0], c0[1], c0[2], F.bounce);
     if (r.occ && (!r.haveOccKey || r.occSigma != sigma || r.occPower != power)) {
-      // the pyramid stores exp(-sigma phi^power) products
+      // The pyramid stores means of 1 - exp(-sigma phi^power).
       r.haveOccKey = true; r.occSigma = sigma; r.occPower = power; r.occDirty = true;
       const float ou[4] = {float(sigma), float(power), 0, 0};
       r.device.GetQueue().WriteBuffer(r.OU, 0, ou, sizeof ou);
@@ -408,14 +438,13 @@ void Renderer::setView(const Camera& cam, const Load& load, std::span<const Supp
   }
   if (extras.clearBox) {
     const auto& cb = *extras.clearBox;
-    set4(136, cb.lo[0], cb.lo[1], cb.lo[2], 1);
-    set4(140, cb.hi[0], cb.hi[1], cb.hi[2], cb.highlight ? 1 : 0);
+    set4(128, cb.lo[0], cb.lo[1], cb.lo[2], 1);
+    set4(132, cb.hi[0], cb.hi[1], cb.hi[2], cb.highlight ? 1 : 0);
   }
   r.device.GetQueue().WriteBuffer(r.U, 0, f.data(), f.size() * sizeof(float));
 }
 
 void Renderer::Impl::encodeVolume(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-  const uint32_t nx = g.nx, ny = g.ny, nz = g.nz;
   int src = 0;  // 0 = phi, 1 = B[0], 2 = B[1]
   auto srcBuffer = [&](int s) -> const wgpu::Buffer& { return s == 0 ? phi : B[s - 1]; };
   if (o.smooth > 1) {
@@ -436,19 +465,12 @@ void Renderer::Impl::encodeVolume(const wgpu::CommandEncoder& enc, const PassTim
     bp.End();
   }
   auto pit = packBG.find(src);
-  if (pit == packBG.end()) pit = packBG.emplace(src, bindGroup(device, pack, {PU, srcBuffer(src), VB})).first;
+  if (pit == packBG.end()) pit = packBG.emplace(src, bindGroup(device, pack, {PU, srcBuffer(src), VB, texView})).first;
   {
     auto p = computePass(enc, ts, "pack");
     p.SetPipeline(pack);
     p.SetBindGroup(0, pit->second);
     p.DispatchWorkgroups(packGroups[0], packGroups[1], packGroups[2]);
-    p.End();
-  }
-  {
-    auto p = computePass(enc, ts, "grad");
-    p.SetPipeline(grad);
-    p.SetBindGroup(0, gradBG);
-    p.DispatchWorkgroups(ceilDiv(nx, 32), ceilDiv(ny, 8), ceilDiv(nz, 4));
     p.End();
   }
   if (o.brick) {
@@ -588,7 +610,6 @@ std::vector<Renderer::ShaderText> Renderer::shaderSources(const RendererOptions&
   std::vector<ShaderText> v;
   v.push_back({"pack", packCode(o.smooth > 0)});
   if (o.smooth > 1) for (int ax = 0; ax < 3; ax++) v.push_back({"blur" + std::to_string(ax), blurCode(ax)});
-  v.push_back({"grad", gradCode(st)});
   if (o.brick) v.push_back({"bricks", wgsl::source("render/bricks.wgsl")});
   if (st && (F.shadows || F.ao > 0 || F.smoothNormals)) {
     v.push_back({"occ0", wgsl::source("render/occ0.wgsl")});

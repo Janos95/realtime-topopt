@@ -2,6 +2,7 @@
 // This file owns the device, the solver, the renderer and the frame scheduler; page.js owns the DOM (controls, status
 // text, the load gizmo on a 2D overlay canvas) and calls the exported tp_* functions.
 #include "common/scenes.h"
+#include "common/overlay.h"
 #include "common/schedule.h"
 #include "topopt/topopt.h"
 
@@ -27,7 +28,7 @@ EM_JS(void, tp_present_pixels, (const uint8_t* px, int w, int h), {
 
 namespace {
 
-struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; int grid = 0; };  // 0 free, 1 mapping, 2 mapped
+struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; };  // 0 free, 1 mapping, 2 mapped
 
 struct WebApp {
   wgpu::Instance instance;
@@ -44,22 +45,20 @@ struct WebApp {
   topopt::Camera cam;
   topopt::Load load;
   bool pendingLoad = false, needVolume = true, viewDirty = true, running = true, busy = true, announced = false;
-  // footbridge scene: its own solver (f32 work vectors), control points and clearance box edited by the page
-  bool solverIsFB = false, pendingFB = false, fbHighlight = false;
+  bool pendingFB = false, fbHighlight = false;
   std::optional<app::FootbridgeState> fb;
   // updates per frame from the GPU time of the previous frames (common/schedule.h; see the page notes in 3d.html)
   app::UpdateScheduler sched;
-  double maxpix = 1.0e6;
   int inflight = 0;
+  uint64_t sceneId = 0;
   uint64_t updates = 0, updCount = 0, frames = 0, rafCount = 0, encoded = 0;
-  double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0, readyT = 0;
+  double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0;
   wgpu::QuerySet qs;
   wgpu::Buffer qResolve;
   std::vector<TsRead> tsPool;
   // readback path
   wgpu::Buffer rb;
   std::shared_ptr<int> rbState = std::make_shared<int>(0);
-  std::shared_ptr<int> alive = std::make_shared<int>(1);
 };
 WebApp* A = nullptr;
 
@@ -125,8 +124,7 @@ void onDevice() {
   std::snprintf(m, sizeof m, "Allocating the %u\xC3\x97%u\xC3\x97%u grid\xE2\x80\xA6", a.grid.nx, a.grid.ny, a.grid.nz);
   tp_event("message", m);
   try {
-    a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, app::solverParams(*a.scene));
-    a.solverIsFB = a.scene->footbridge;
+    a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, app::solverParams(*a.scene, a.grid.ny));
     tp_event("device", "");
   } catch (const std::exception& e) {
     fail(std::string("Error: ") + e.what());
@@ -136,33 +134,14 @@ void onDevice() {
 void startScene(const app::Scene* sc) {
   WebApp& a = *A;
   a.busy = true; a.announced = false;
+  a.sceneId++;
   a.scene = sc;
   tp_event("message", "Setting up the scene\xE2\x80\xA6");
   try {
-    if (sc->footbridge != a.solverIsFB) {  // the footbridge and the other scenes need different solvers
-      a.renderer.reset();
-      a.solver.reset();
-      a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, app::solverParams(*sc));
-      a.solverIsFB = sc->footbridge;
-      if (a.W) createRenderer();
-    }
-    a.solver->setParams(app::solverParams(*sc, a.solver->params()));
-    a.solver->setScene(sc->supports);
     a.pendingLoad = false; a.pendingFB = false; a.fbHighlight = false;
-    if (sc->footbridge) {
-      a.fb.emplace();
-      a.fb->cfg = app::defaultFootbridgeConfig(a.grid.lx(), a.grid.lz());
-      a.fb->rebuild(a.grid.ny);
-      a.solver->setPrimitives(a.fb->prims, {.ribbonLoad = true, .totalF = a.fb->cfg.totalF});
-    } else {
-      a.fb.reset();
-      a.solver->clearRegions();
-      a.load = sc->load;
-      a.solver->setLoad(a.load);
-    }
-    a.solver->init();
+    app::startScene(*a.solver, *sc, a.load, a.fb);
     a.cam = sc->cam;
-    a.updates = 0; a.encoded = 0; a.sched.acc = 0; a.startT = emscripten_get_now();
+    a.updates = 0; a.encoded = 0; a.startT = emscripten_get_now();
     a.needVolume = true; a.viewDirty = true;
   } catch (const std::exception& e) {
     fail(std::string("Error: ") + e.what());
@@ -181,24 +160,37 @@ void frame(double now) {
     const double ms = p ? double(p[3] - p[0]) / 1e6 : 0;
     t.buf.Unmap();
     *t.state = 0;
-    a.sched.measured(ms, t.k, t.grid);
+    a.sched.measured(ms, t.k);
   }
   if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
+    a.sched.restart();
     a.busy = false;
-    // the frame-rate window starts with the scene: the frames before it (set-up, the first use of the pipelines) say
-    // nothing about what the budget should be
-    a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now; a.readyT = now;
+    a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now;
     if (!a.announced) { a.announced = true; tp_event("ready", a.scene->key.c_str()); }
     return;
   }
   if (a.busy || !a.renderer || a.inflight >= 2) return;
+  const bool hasPendingFB = a.fb && a.pendingFB;
+  if (!a.running && !a.viewDirty && !a.pendingLoad && !hasPendingFB) return;
+  // Acquire the output before advancing the solver. If a resize leaves no
+  // surface texture, retry with the same edits and buffer parity next frame.
+  wgpu::SurfaceTexture st;
+  if (!a.readback) {
+    a.surface.GetCurrentTexture(&st);
+    if (!st.texture) return;
+  } else if (*a.rbState != 0) {
+    return;
+  }
+  uint32_t kUsed = a.sched.beginFrame(a.running, a.pendingLoad || hasPendingFB);
   if (a.pendingLoad) {
     a.solver->setLoad(a.load);
     a.pendingLoad = false; a.viewDirty = true; a.needVolume = true;
   }
-  const bool hasPendingFB = a.fb && a.pendingFB;
-  if (!a.running && !a.viewDirty && !hasPendingFB) return;
-  uint32_t kUsed = a.sched.beginFrame(a.solver->onCoarseGrid(), a.running);
+  // Both kinds of edit can change the resolution of the next update.
+  if (hasPendingFB) {
+    a.solver->setPrimitives(a.fb->prims, {.ribbonLoad = true, .totalF = a.fb->cfg.totalF});
+    a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
+  }
   wgpu::CommandEncoder enc = a.device.CreateCommandEncoder();
   TsRead* ts = nullptr;
   if (a.running && a.timestamps) for (TsRead& t : a.tsPool) if (*t.state == 0) { ts = &t; break; }
@@ -209,27 +201,15 @@ void frame(double now) {
     d.timestampWrites = &tw;
     enc.BeginComputePass(&d).End();
   }
-  if (hasPendingFB) {  // moved handles: new regions and load map, in this frame's encoder
-    a.fb->rebuild(a.grid.ny);
-    a.solver->setPrimitives(a.fb->prims, {.ribbonLoad = true, .totalF = a.fb->cfg.totalF});
-    a.solver->encodeControls(enc);
-    a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
-  }
-  // (a frame's updates end where the grid changes: the next frame's count is the other grid's)
-  const int frameGrid = app::encodeUpdates(*a.solver, enc, a.sched.coarseNow, kUsed);
+  app::encodeUpdates(*a.solver, enc, kUsed);
   a.encoded += kUsed;
-  a.solver->encodeShow(enc);
   a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
   // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
   const bool volume = kUsed > 0 || a.needVolume;
-  bool copied = false;
   if (a.readback) {
     a.renderer->encode(enc, volume);
-    if (*a.rbState == 0) { enc.CopyBufferToBuffer(a.renderer->output(), 0, a.rb, 0, uint64_t(a.W) * a.H * 4); copied = true; }
+    enc.CopyBufferToBuffer(a.renderer->output(), 0, a.rb, 0, uint64_t(a.W) * a.H * 4);
   } else {
-    wgpu::SurfaceTexture st;
-    a.surface.GetCurrentTexture(&st);
-    if (!st.texture) return;
     a.renderer->encodeTo(enc, st.texture.CreateView(), a.format, volume);
   }
   a.needVolume = false; a.viewDirty = false;
@@ -245,7 +225,7 @@ void frame(double now) {
   const double tSubmit = emscripten_get_now();
   wgpu::CommandBuffer cb = enc.Finish();
   a.device.GetQueue().Submit(1, &cb);
-  if (copied) {  // the frame goes to the 2D canvas as soon as it is mapped
+  if (a.readback) {  // the frame goes to the 2D canvas as soon as it is mapped
     *a.rbState = 1;
     std::shared_ptr<int> st = a.rbState;
     const wgpu::Buffer rb = a.rb;
@@ -261,14 +241,15 @@ void frame(double now) {
   }
   a.inflight++;
   const bool wallTime = !a.timestamps && a.running;
-  a.device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous, [kUsed, tSubmit, wallTime, frameGrid](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+  a.device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous, [kUsed, tSubmit, wallTime, scene = a.sceneId](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
     if (!A) return;
     A->inflight--;
+    if (scene != A->sceneId) return;
     A->frames++; A->updates += kUsed; A->updCount += kUsed;
-    if (wallTime) A->sched.measured(emscripten_get_now() - tSubmit, kUsed, frameGrid);
+    if (wallTime) A->sched.measured(emscripten_get_now() - tSubmit, kUsed);
   });
   if (ts) {
-    ts->k = kUsed; ts->grid = frameGrid;
+    ts->k = kUsed;
     *ts->state = 1;
     std::shared_ptr<int> st = ts->state;
     ts->buf.MapAsync(wgpu::MapMode::Read, 0, 32, wgpu::CallbackMode::AllowSpontaneous,
@@ -277,8 +258,6 @@ void frame(double now) {
   if (now - a.fpsT0 > 500) {
     const double dt = now - a.fpsT0;
     a.fps = a.frames * 1000 / dt; a.updRate = a.updCount * 1000 / dt; a.rafRate = a.rafCount * 1000 / dt;
-    // the budget shrinks when frames get dropped and grows back otherwise
-    if (a.running && !a.busy) a.sched.window(a.fps, a.rafRate, now - a.readyT > 1500);
     a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now;
   }
 }
@@ -287,25 +266,21 @@ void frame(double now) {
 
 extern "C" {
 
-// ny: grid 2ny x ny x ny. readback: draw through a 2D canvas (headless browsers without a GPU swap chain).
-// solver options of the page (?sparse=, ?coarse=, ?move=, ?gate=); call before tp_init. A negative count or a
-// gateEnergy <= 0 leaves the demos' default.
-EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, double gateEnergy, int coarseOnMove) {
-  app::demoOptions().sparse = sparse != 0;
-  if (coarseStart >= 0) { app::demoOptions().coarseStart = coarseStart; app::demoOptions().coarseStart2 = std::min(app::demoOptions().coarseStart2, coarseStart); }
-  if (coarseOnMove >= 0) app::demoOptions().coarseOnMove = coarseOnMove;
-  if (gateEnergy > 0) app::demoOptions().gateEnergy = gateEnergy;
+// A negative count leaves the corresponding demo default unchanged.
+EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, int coarseOnMove) {
+  auto& opts = app::demoOptions();
+  opts.sparse = sparse != 0;
+  if (coarseStart >= 0) opts.coarseStart = coarseStart;
+  if (coarseOnMove >= 0) opts.coarseOnMove = coarseOnMove;
 }
-// ?adapt=T: the tolerance of the adaptive end of the coarse phases (0: they last ?coarse= / ?move= updates)
-EMSCRIPTEN_KEEPALIVE void tp_set_adapt(double tol) { app::demoOptions().coarseAdaptTol = tol; }
-// ?coarseview=blocks (0): the coarse grid's design is shown as blocks of 2x2x2 cells instead of interpolated (1, the default)
-EMSCRIPTEN_KEEPALIVE void tp_set_coarse_view(int linear) { app::demoOptions().coarseShowLinear = linear != 0; }
-EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int classic, double budget, double maxpix, double manualK) {
+
+// The grid is 2ny x ny x ny. Use readback for headless browsers without a GPU swap chain.
+EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int classic, double budget, double manualK) {
   A = new WebApp;
   A->grid = {uint32_t(2 * ny), uint32_t(ny), uint32_t(ny)};
   A->scene = &app::scenes()[size_t(std::clamp(sceneIndex, 0, int(app::scenes().size()) - 1))];
   A->readback = readback != 0; A->classic = classic != 0;
-  A->sched.setTarget(budget); A->maxpix = maxpix; A->sched.setManual(manualK);
+  A->sched = {budget, manualK};
   A->cam = A->scene->cam;
   A->instance = wgpu::CreateInstance(nullptr);
   wgpu::RequestAdapterOptions ao;
@@ -353,24 +328,42 @@ EMSCRIPTEN_KEEPALIVE void tp_set_camera(double az, double el, double dist, doubl
   A->cam.az = az; A->cam.el = el; A->cam.dist = dist; A->cam.fov = fov; A->viewDirty = true;
   if (hasTarget) A->cam.target = std::array<double, 3>{tx, ty, tz}; else A->cam.target.reset();
 }
-// footbridge: move control point i / the clearance box (the page clamps them); highlight the box while it is
-// hovered or dragged. The new regions go to the solver with the next frame.
-EMSCRIPTEN_KEEPALIVE void tp_fb_set_point(int i, double x, double y, double z) {
-  if (!A || !A->fb || i < 0 || size_t(i) >= A->fb->cfg.points.size()) return;
-  A->fb->cfg.points[size_t(i)] = {x, y, z};
-  A->fb->rebuild(A->grid.ny);
-  A->pendingFB = true; A->viewDirty = true;
+// The overlay works in CSS pixels, independently of the renderer's pixel cap.
+EMSCRIPTEN_KEEPALIVE const app::DragGizmo* tp_drag_gizmo(double w, double h, double x, double y, double z, double ox, double oy, double oz) {
+  static app::DragGizmo g;
+  static_assert(sizeof(g) == (4 + 3 * 5 + 3 * 7) * sizeof(double));  // layout read by page.js
+  g = app::dragGizmo(topopt::Projection(A->cam, w, h), {x, y, z}, {ox, oy, oz}, bool(A->fb));
+  return g.depth ? &g : nullptr;
 }
-EMSCRIPTEN_KEEPALIVE void tp_fb_set_box(double cx, double cy, double cz) {
-  if (!A || !A->fb) return;
-  A->fb->cfg.clearBox.cx = cx; A->fb->cfg.clearBox.cy = cy; A->fb->cfg.clearBox.cz = cz;
-  A->pendingFB = true; A->viewDirty = true;
+EMSCRIPTEN_KEEPALIVE const double* tp_pick_drag(double w, double h, double x, double y, int selected, int touch) {
+  const app::Vec3 p{A->load.cx * A->grid.lx(), A->load.cy, A->load.cz * A->grid.lz()};
+  const auto hit = app::pickDrag(topopt::Projection(A->cam, w, h), p, A->fb ? &A->fb->cfg : nullptr, selected, x, y, 1, touch);
+  if (hit.handle < 0) return nullptr;
+  static double result[5];
+  result[0] = hit.handle; result[1] = hit.axis;
+  std::copy(hit.p.begin(), hit.p.end(), result + 2);
+  return result;
+}
+EMSCRIPTEN_KEEPALIVE const double* tp_drag_position(double w, double h, double x, double y, double z, int axis, double dx, double dy) {
+  static app::Vec3 p;
+  p = app::dragPosition(topopt::Projection(A->cam, w, h), {x, y, z}, axis, dx, dy);
+  if (!A->fb) {
+    A->pendingLoad |= app::moveLoad(A->load, p, A->grid);
+    p = {A->load.cx, A->load.cy, A->load.cz};
+  }
+  return p.data();
+}
+EMSCRIPTEN_KEEPALIVE bool tp_fb_move(int i, double x, double y, double z) {
+  if (!A || !A->fb || !A->fb->move(i, {x, y, z}, A->grid)) return false;
+  A->fb->rebuild(A->grid.ny);
+  A->pendingFB = true;
+  return true;
 }
 EMSCRIPTEN_KEEPALIVE void tp_fb_highlight(int on) {
   if (!A || A->fbHighlight == (on != 0)) return;
   A->fbHighlight = on != 0; A->viewDirty = true;
 }
-// footbridge state for the page's overlay: {points, samples, clearBox, loadGlyph: {arrowLen, arrows: [{tip, tail, alpha}]}}
+// Bridge handles and centerline for the page overlay.
 EMSCRIPTEN_KEEPALIVE const char* tp_fb_json() {
   static std::string s;
   s.clear();
@@ -384,18 +377,8 @@ EMSCRIPTEN_KEEPALIVE const char* tp_fb_json() {
   std::snprintf(b, sizeof b, ",\"clearBox\":{\"enabled\":%s,\"cx\":%.17g,\"cy\":%.17g,\"cz\":%.17g,\"sx\":%.17g,\"sy\":%.17g,\"sz\":%.17g}", c.enabled ? "true" : "false",
                 c.cx, c.cy, c.cz, c.sx, c.sy, c.sz);
   s += b;
-  std::snprintf(b, sizeof b, ",\"loadGlyph\":{\"arrowLen\":%.17g,\"arrows\":[", f.glyph.arrowLen);
-  s += b;
-  for (size_t i = 0; i < f.glyph.arrows.size(); i++) {
-    char al[64];
-    std::snprintf(al, sizeof al, ",\"alpha\":%.17g}", f.glyph.arrows[i].alpha);
-    s += std::string(i ? "," : "") + "{\"tip\":" + v3(f.glyph.arrows[i].tip) + ",\"tail\":" + v3(f.glyph.arrows[i].tail) + al;
-  }
-  return (s += "]}}").c_str();
-}
-EMSCRIPTEN_KEEPALIVE void tp_set_load(double cx, double cy, double cz) {
-  if (!A) return;
-  A->load.cx = cx; A->load.cy = cy; A->load.cz = cz; A->pendingLoad = true; A->viewDirty = true;
+  s += ",\"loadArrows\":" + std::to_string(f.arrows.size()) + "}";
+  return s.c_str();
 }
 EMSCRIPTEN_KEEPALIVE void tp_set_running(int running) { if (A) A->running = running != 0; }
 // asks for fresh statistics (objective, material fraction); they show up in tp_status a little later

@@ -1,5 +1,4 @@
-// Port of the recorder's overlay compositor. The arithmetic (doubles, order of operations, rounding into bytes)
-// follows the original line by line, so that the composited frames are identical.
+// Mouse constraints shared by the demos and the recorder's CPU overlay.
 #include "common/overlay.h"
 
 #include <algorithm>
@@ -13,19 +12,6 @@ namespace {
 using Rgb = std::array<double, 3>;
 using P2 = std::optional<Vec3>;  // projected point (x, y, depth) or nothing
 
-// Math.hypot of V8: scaled by the largest magnitude, Kahan summation
-double hyp(std::initializer_list<double> v) {
-  double m = 0;
-  for (double x : v) m = std::max(m, std::fabs(x));
-  if (m == 0) return 0;
-  double sum = 0, comp = 0;
-  for (double x : v) {
-    const double n = std::fabs(x) / m, summand = n * n - comp, prelim = sum + summand;
-    comp = (prelim - sum) - summand;
-    sum = prelim;
-  }
-  return std::sqrt(sum) * m;
-}
 double jsRound(double x) { return std::floor(x + 0.5); }
 uint8_t toU8(double v) { return v == v ? uint8_t(int64_t(v)) : 0; }  // typed-array store: truncate, wrap
 
@@ -60,7 +46,7 @@ void drawSegment(uint8_t* buf, int W, int H, double x0, double y0, double x1, do
     for (int x = ix0; x <= ix1; x++) {
       const double px = x + 0.5 - x0;
       const double u = std::max(0.0, std::min(1.0, (px * dx + py * dy) / len2));
-      const double d = hyp({px - u * dx, py - u * dy});
+      const double d = std::hypot(px - u * dx, py - u * dy);
       if (halo) {
         const double ah = (1 - smoothstep(hw + halo->pad - 0.8, hw + halo->pad + 0.8, d)) * halo->alpha;
         if (ah > 0.002) blendPixel(buf, W, H, x, y, halo->color[0], halo->color[1], halo->color[2], ah);
@@ -90,9 +76,9 @@ void drawHandle(uint8_t* buf, int W, int H, double cx, double cy, double radius,
     const double dy = y + 0.5 - cy;
     for (int x = ix0; x <= ix1; x++) {
       const double dx = x + 0.5 - cx;
-      const double d = hyp({dx, dy});
+      const double d = std::hypot(dx, dy);
       // soft drop shadow slightly below-right
-      const double ds = hyp({dx - 1.2, dy - 2.6});
+      const double ds = std::hypot(dx - 1.2, dy - 2.6);
       if (ds < R + 6) {
         const double sh = (1 - smoothstep(R - 1.0, R + 5.5, ds)) * 0.24 * s.alpha;
         if (sh > 0.002) blendPixel(buf, W, H, x, y, 16, 18, 22, sh);
@@ -152,7 +138,7 @@ void drawCursor(uint8_t* buf, int W, int H, double cx, double cy, bool grabbing,
     const double pad = std::ceil(rRing + 4);
     for (int y = imax(0, std::floor(cy - pad)); y <= imin(H - 1, std::ceil(cy + pad)); y++)
       for (int x = imax(0, std::floor(cx - pad)); x <= imin(W - 1, std::ceil(cx + pad)); x++) {
-        const double d = hyp({x + 0.5 - cx, y + 0.5 - cy});
+        const double d = std::hypot(x + 0.5 - cx, y + 0.5 - cy);
         const double ring = std::max(0.0, 1 - std::fabs(d - rRing) / 1.8);
         if (ring > 0.01) blendPixel(buf, W, H, x, y, accent[0], accent[1], accent[2], ring * 0.45 * alpha);
       }
@@ -182,91 +168,140 @@ void drawCursor(uint8_t* buf, int W, int H, double cx, double cy, bool grabbing,
   }
 }
 
-void drawFilledPoly(uint8_t* buf, int W, int H, const Poly& poly, const Rgb& c, double a) {
-  if (a <= 0.002 || poly.size() < 3) return;
-  const double inf = std::numeric_limits<double>::infinity();
-  double x0 = inf, x1 = -inf, y0 = inf, y1 = -inf;
-  for (const auto& p : poly) {
-    if (p[0] < x0) x0 = p[0];
-    if (p[0] > x1) x1 = p[0];
-    if (p[1] < y0) y0 = p[1];
-    if (p[1] > y1) y1 = p[1];
-  }
-  const int ix0 = imax(0, std::floor(x0 - 1.5)), ix1 = imin(W - 1, std::ceil(x1 + 1.5));
-  const int iy0 = imax(0, std::floor(y0 - 1.5)), iy1 = imin(H - 1, std::ceil(y1 + 1.5));
-  for (int y = iy0; y <= iy1; y++) {
-    const double py = y + 0.5;
-    for (int x = ix0; x <= ix1; x++) {
-      const double d = polySDF(x + 0.5, py, poly);
-      if (d < 1.0) {
-        const double cov = (1 - smoothstep(-0.65, 0.65, d)) * a;
-        if (cov > 0.002) blendPixel(buf, W, H, x, y, c[0], c[1], c[2], cov);
-      }
-    }
-  }
-}
-
-P2 proj(const OverlayBasis& B, const Vec3& p) {
+P2 proj(const topopt::Projection& B, const Vec3& p) {
   Vec3 out;
-  return overlayProject(B, p, out) ? P2(out) : P2();
-}
-
-// distributed-load glyph: thin downward arrows onto the deck
-void drawDistributedLoad(uint8_t* buf, int W, int H, const OverlayBasis& B, const LoadGlyph& lg, double alpha, double scale) {
-  if (alpha <= 0.01 || lg.arrows.empty()) return;
-  const Rgb col{192, 92, 86};
-  const double lineW = 1.35 * scale;
-  struct Item { Vec3 tip, tail; double a; };
-  std::vector<Item> items;
-  for (const auto& ar : lg.arrows) {
-    const P2 tip = proj(B, ar.tip), tail = proj(B, ar.tail);
-    if (!tip || !tail) continue;
-    items.push_back({*tip, *tail, ar.alpha * alpha});
-  }
-  std::stable_sort(items.begin(), items.end(), [](const Item& u, const Item& v) { return u.tip[2] > v.tip[2]; });  // back to front
-  const double arrowLenW = std::max(lg.arrowLen != 0 ? lg.arrowLen : 0.12, 1e-4);
-  const double headLenW = std::min(0.032, 0.30 * arrowLenW);
-  for (const Item& it : items) {
-    const double dx = it.tip[0] - it.tail[0], dy = it.tip[1] - it.tail[1];
-    const double lenPx = hyp({dx, dy});
-    if (lenPx < 2.0) continue;
-    const double ux = dx / lenPx, uy = dy / lenPx, px = -uy, py = ux;
-    const double headPx = std::max(4.5 * scale, std::min(lenPx * 0.45, (headLenW / arrowLenW) * lenPx));
-    const double halfW = headPx * 0.36;
-    const double bx = it.tip[0] - ux * headPx, by = it.tip[1] - uy * headPx;
-    const double startOff = std::min(lineW * 0.65, lenPx * 0.15);
-    drawSegment(buf, W, H, it.tail[0] + ux * startOff, it.tail[1] + uy * startOff, bx + ux * 0.4, by + uy * 0.4, lineW, col, 0.66 * it.a, nullptr);
-    drawFilledPoly(buf, W, H, {{it.tip[0], it.tip[1]}, {bx + px * halfW, by + py * halfW}, {bx - px * halfW, by - py * halfW}}, col, 0.84 * it.a);
-  }
+  return B.project(p, out) ? P2(out) : P2();
 }
 
 }  // namespace
 
-OverlayBasis overlayBasis(const topopt::Camera& cam, double W, double H, double Lx, double Lz) {
-  const Vec3 tgt = cam.target ? *cam.target : Vec3{Lx / 2, 0.45, Lz / 2};
-  const double c = std::cos(cam.el);
-  const Vec3 eye{tgt[0] + cam.dist * c * std::sin(cam.az), tgt[1] + cam.dist * std::sin(cam.el), tgt[2] + cam.dist * c * std::cos(cam.az)};
-  auto nrm = [](const Vec3& a) { double l = hyp({a[0], a[1], a[2]}); if (l == 0) l = 1; return Vec3{a[0] / l, a[1] / l, a[2] / l}; };
-  auto cross = [](const Vec3& a, const Vec3& b) { return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
-  const Vec3 fw = nrm({tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]});
-  const Vec3 rt = nrm(cross(fw, {0, 1, 0}));
-  const Vec3 up = cross(rt, fw);
-  return {eye, fw, rt, up, std::tan((cam.fov != 0 ? cam.fov : 32.0) * 3.141592653589793 / 360), W, H};
+// Unit screen direction and foreshortening of a world axis at q.
+static Vec3 dragAxis(const topopt::Projection& B, const Vec3& q, int axis) {
+  const double k = 2 * B.t * B.fw[axis] / B.H;
+  const double x = B.rt[axis] - (q[0] - 0.5 * B.W) * k;
+  const double y = -B.up[axis] - (q[1] - 0.5 * B.H) * k;
+  const double length = std::hypot(x, y);
+  // Exactly end-on there is no projected line. Keep a usable slider for the bridge.
+  if (length < 1e-6) return {axis == 0 ? 1.0 : 0.0, axis == 0 ? 0.0 : axis == 1 ? -1.0 : 1.0, 0};
+  return {x / length, y / length, length};
 }
 
-bool overlayProject(const OverlayBasis& B, const Vec3& p, Vec3& out) {
-  const Vec3 q{p[0] - B.eye[0], p[1] - B.eye[1], p[2] - B.eye[2]};
-  auto dot = [](const Vec3& a, const Vec3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
-  const double z = dot(q, B.fw);
-  if (z < 1e-3) return false;
-  out = {(dot(q, B.rt) / (z * B.t * B.W / B.H) + 1) * 0.5 * B.W, (1 - dot(q, B.up) / (z * B.t)) * 0.5 * B.H, z};
-  return true;
+std::vector<DragHandle> bridgeHandles(const topopt::Projection& B, const FootbridgeConfig& bridge) {
+  std::vector<DragHandle> handles;
+  handles.reserve(bridge.points.size());
+  auto add = [&](int id, const Vec3& p) {
+    Vec3 q;
+    if (B.project(p, q)) handles.push_back({id, p, q[0], q[1], q[2]});
+  };
+  for (size_t i = 1; i + 1 < bridge.points.size(); i++) add(10 + int(i), bridge.points[i]);
+  const auto& b = bridge.clearBox;
+  if (b.enabled) add(100, {b.cx, b.cy, b.cz});
+  return handles;
+}
+
+DragGizmo dragGizmo(const topopt::Projection& B, const Vec3& p, const Vec3& origin, bool bridge, double s) {
+  DragGizmo g{};
+  Vec3 q;
+  if (!B.project(p, q)) return g;
+  g.cx = q[0]; g.cy = q[1]; g.depth = q[2];
+  g.size = bridge ? std::clamp(0.11 * B.H, 18 * s, 62 * s) : std::clamp(0.22 * B.H, 34 * s, 78 * s);
+  // While dragging, translate the whole control without rotating it away from the grab.
+  if (origin != p && !B.project(origin, q)) return {};
+  for (int i = 0; i < 3; i++) {
+    const auto [ux, uy, length] = dragAxis(B, q, i);
+    g.axes[i] = {ux, uy, std::min(1.0, length / 0.35), g.cx + ux * g.size, g.cy + uy * g.size};
+  }
+  const double radius = std::clamp(0.5 * g.size, 26 * s, 34 * s);
+  const double half = std::clamp(0.135 * g.size, 7 * s, 9 * s);
+  for (int n = 0; n < 3; n++) {
+    const auto& a = g.axes[(n + 1) % 3];
+    const auto& b = g.axes[(n + 2) % 3];
+    const auto& normal = g.axes[n];
+    const double view = std::abs(origin[n] - B.eye[n]) / q[2];
+    const double vis = std::clamp((view - 0.07) / 0.08, 0.0, 1.0);
+    if (vis < 0.3 || a.vis < 0.3 || b.vis < 0.3) continue;
+    // Center the square in the sector between its two arrows that doesn't
+    // contain the third. Limit the skew so the near edge stays easy to hit.
+    double x = a.ux + b.ux, y = a.uy + b.uy;
+    const double length = std::hypot(x, y);
+    if (length < 1e-6) continue;
+    x /= length; y /= length;
+    if (normal.vis >= 0.3 && normal.ux * x + normal.uy * y > length / 2) { x = -x; y = -y; }
+    if (a.ux * x + a.uy * y > 0.88) continue;
+    const double r = half * std::max(0.8, length);
+    const double t = half * std::max(0.8, std::hypot(a.ux - b.ux, a.uy - b.uy));
+    g.planes[n] = {g.cx + radius * x, g.cy + radius * y, r * x, r * y, -t * y, t * x, vis};
+  }
+  return g;
+}
+
+DragHit pickDrag(const topopt::Projection& B, const Vec3& load, const FootbridgeConfig* bridge, int selected,
+                 double x, double y, double s, bool touch) {
+  Vec3 p = load;
+  DragHit nearest;
+  double nearDistance = (touch ? 22 : 16) * s;
+  if (bridge) {
+    double depth = 1e30;
+    bool found = false;
+    for (const auto& h : bridgeHandles(B, *bridge)) {
+      if (h.id == selected) { p = h.p; found = true; }
+      const double d = std::hypot(x - h.x, y - h.y);
+      if (d < nearDistance || (d == nearDistance && h.z < depth)) {
+        nearDistance = d; depth = h.z; nearest = {h.id, 3, h.p};
+      }
+    }
+    if (!found) return nearest;
+  }
+  const auto g = dragGizmo(B, p, p, bridge != nullptr, s);
+  if (!g.depth) return {};
+  const double dx = x - g.cx, dy = y - g.cy;
+  // Shrink the invisible hit padding when an arrow is near the next dot.
+  if (nearest.handle >= 0 && nearDistance <= std::max(8 * s, 0.4 * g.size)) return nearest;
+  if (!bridge && std::hypot(dx, dy) <= (touch ? 18 : 12) * s) return {3, 3, p};
+  int best = -1;
+  double distance = (touch ? 18 : 11) * s;
+  for (int i = 0; i < 3; i++) {
+    const auto& a = g.axes[i];
+    const double t = std::min(g.size + 6 * s, dx * a.ux + dy * a.uy);
+    const double d = std::hypot(dx - t * a.ux, dy - t * a.uy);
+    if (a.vis >= 0.3 && t > 10 * s && d < distance) { distance = d; best = i; }
+    const auto& square = g.planes[i];
+    const double gap = std::hypot(x - square.x, y - square.y) - 7 * s;
+    if (square.vis && gap < distance) { distance = gap; best = 4 + i; }
+  }
+  if (best < 0) return nearest;
+  return {bridge ? selected : best, best, p};
+}
+
+Vec3 dragPosition(const topopt::Projection& B, Vec3 start, int axis, double dx, double dy) {
+  Vec3 q;
+  if (!B.project(start, q)) return start;
+  const double scale = 2 * B.t * q[2] / B.H;
+  if (axis >= 3) {
+    // Intersect the new view ray with the grabbed plane. Limit the depth
+    // correction at grazing angles and never cross the vanishing line.
+    const int n = axis - 4;
+    Vec3 delta;
+    for (int i = 0; i < 3; i++) delta[i] = scale * (dx * B.rt[i] - dy * B.up[i]);
+    double slope = 0;
+    if (n >= 0) {
+      const double depth = start[n] - B.eye[n];
+      slope = delta[n] / std::copysign(std::max(std::abs(depth), 0.25 * q[2]), depth);
+    }
+    for (int i = 0; i < 3; i++) if (i != n)
+      start[i] += (delta[i] - slope * (start[i] - B.eye[i])) / std::max(0.25, 1 + slope);
+    return start;
+  }
+  // Invert the perspective division along the guide. Bound the gain near
+  // end-on without changing direction or amplifying perpendicular jitter.
+  const auto [ux, uy, length] = dragAxis(B, q, axis);
+  const double d = scale * (dx * ux + dy * uy);
+  start[axis] += d / std::max(0.35, length - d * B.fw[axis] / q[2]);
+  return start;
 }
 
 void drawFootbridgeOverlay(uint8_t* buf, int W, int H, const topopt::Camera& cam, const FootbridgeOverlay& o, double Lx, double Lz) {
-  const OverlayBasis B = overlayBasis(cam, W, H, Lx, Lz);
-  // the load glyph goes under the spline and the handles
-  if (o.loadGlyph && o.loadAlpha > 0.01) drawDistributedLoad(buf, W, H, B, *o.loadGlyph, o.loadAlpha, o.scale);
+  const topopt::Projection B(cam, W, H, Lx, Lz);
   if (o.uiAlpha > 0.01) {
     std::vector<P2> s2d;
     for (const Vec3& p : o.samples) s2d.push_back(proj(B, p));

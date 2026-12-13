@@ -8,6 +8,7 @@
 #include "render/hash4.wgsl"
 @group(0) @binding(1) var<storage, read> A: array<f32>;
 @group(0) @binding(2) var<storage, read_write> V: array<u32>;
+@group(0) @binding(3) var T: texture_storage_3d<rgba8unorm, write>;
 #if !BLUR
 @compute @workgroup_size(4, 8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {

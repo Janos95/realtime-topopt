@@ -1,6 +1,6 @@
 # Web frontend (Emscripten): topopt_web.js + topopt_web.wasm, the module behind the page (3d.html in the repository
 # root loads cpp/web/page.js, which imports it). cpp/tools/build_web.sh builds it and puts it into cpp/web/.
-add_executable(topopt_web main.cpp ../common/footbridge.cpp)
+add_executable(topopt_web main.cpp ../common/footbridge.cpp ../common/overlay.cpp)
 target_link_libraries(topopt_web PRIVATE topopt::topopt topopt_webgpu_impl)
 target_include_directories(topopt_web PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_options(topopt_web PRIVATE -fwasm-exceptions)

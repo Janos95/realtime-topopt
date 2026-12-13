@@ -1,12 +1,12 @@
-// Runs a scripted solver session and dumps or hashes fields: for the regression check (cpp/tests/check.sh, sessions in
-// cpp/tests/cases), for the bit-for-bit comparison against the retired JavaScript solver
-// (cpp/tools/migration/solver_compare.mjs writes the script, runs the same session in Node and compares) and for timing.
+// Runs a scripted solver session for regression tests, field comparisons and timing (cpp/tests).
 //   topopt_solver_check <case.txt> <outdir>
 // case.txt, one command per line, executed in order:
 //   grid nx ny nz            (first)                 param <name> <value>     (before init; gamma, loadPad, volPenalty, eps, ...)
 //   prim ... / setprims ribbonLoad totalF            prescribed regions (see below), also to move them later
 //   support x0 y0 z0 x1 y1 z1                        load cx cy cz w wz F     (wz < 0: not set; also moves the load later)
 //   init                                             steps n
+//   trace            run one step, print its kernels
+//   clear            release prescribed regions and reinstate the patch load
 //   dump <name>      phi, scalar slots and displacement to <outdir>/<name>.{phi,S,v}
 //   hash <name>      their fingerprints on stdout;  render W H studio|classic  fingerprint of a rendered image
 //   shaders          WGSL of all pipelines created so far to <outdir>/shaders/
@@ -16,6 +16,7 @@
 #include "topopt/topopt.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -46,7 +47,6 @@ int main(int argc, char** argv) {
         solver->encodeStep(enc);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
-        app::settleDecisions(gpu, *solver);
       }
     };
     std::ifstream in(argv[1]);
@@ -59,40 +59,27 @@ int main(int argc, char** argv) {
       else if (cmd == "param") {
         std::string k; double v; s >> k >> v;
         if (k == "gamma") params.gamma = v;
+        else if (k == "followLoad") params.followLoad = v != 0;
         else if (k == "loadPad") params.loadPad = int(v);
+        else if (k == "surfacePad") params.surfacePad = v != 0;
         else if (k == "volPenalty") params.volPenalty = v;
         else if (k == "eps") params.eps = v;
         else if (k == "nu") params.nu = v;
         else if (k == "e0") params.e0 = v;
         else if (k == "emin") params.emin = v;
+        else if (k == "scaleMax") params.scaleMax = v;
+        else if (k == "mmMove") params.mmMove = v;
+        else if (k == "sparsePhiTol") params.sparsePhiTol = v;
         else if (k == "sdsTau") params.sdsTau = v;
         else if (k == "phi0") params.phi0 = v;
         else if (k == "f16Krylov") params.f16Krylov = v != 0;
         else if (k == "sparse") params.sparse = v != 0;
         else if (k == "sparseRings") params.sparseRings = int(v);
-        else if (k == "sparsePeriod") params.sparsePeriod = int(v);
-        else if (k == "sparseMaxActive") params.sparseMaxActive = v;
-        else if (k == "sparseCalm") params.sparseCalm = v;
         else if (k == "coarseStart") params.coarseStart = int(v);
-        else if (k == "gateEnergy") params.gateEnergy = v;
         else if (k == "coarseStart2") params.coarseStart2 = int(v);
         else if (k == "coarseOnMove") params.coarseOnMove = int(v);
-        else if (k == "takeoverSharpen") params.takeoverSharpen = int(v);
-        else if (k == "takeoverScale") params.takeoverScale = v != 0;
         else if (k == "coarseVoidStrip") params.coarseVoidStrip = v;
-        else if (k == "guardedDispatch") params.guardedDispatch = v != 0;
-        else if (k == "sparseStay") params.sparseStay = v;
-        else if (k == "coarseAdaptTol") params.coarseAdaptTol = v;
-        else if (k == "coarseAdaptMinStart") params.coarseAdaptMinStart = int(v);
-        else if (k == "coarseAdaptMinMove") params.coarseAdaptMinMove = int(v);
-        else if (k == "sparseCoarseMasks") params.sparseCoarseMasks = int(v);
-        else if (k == "sparseBlurMask") params.sparseBlurMask = v != 0;
-        else if (k == "gateOnMove") params.gateOnMove = v;
-        else if (k == "sparseRebuildRatio") params.sparseRebuildRatio = v;
         else if (k == "stateEvery") params.stateEvery = int(v);
-        else if (k == "stateSkipTol") params.stateSkipTol = v;
-        else if (k == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
-        else if (k == "sparseRebuild") params.sparseRebuild = int(v);
         else throw std::runtime_error("unknown param " + k);
         if (solver) solver->setParams(params);
       } else if (cmd == "support") {
@@ -114,6 +101,8 @@ int main(int argc, char** argv) {
         s >> ribbon >> totalF;
         need().setPrimitives(prims, {.ribbonLoad = ribbon != 0, .totalF = totalF});
         prims.clear();
+      } else if (cmd == "clear") {
+        need().clearRegions();
       } else if (cmd == "init") {
         need().init();
         app::runUntilReady(gpu, *solver);
@@ -122,21 +111,23 @@ int main(int argc, char** argv) {
       } else if (cmd == "steps") {
         int n = 0; s >> n;
         step(n);
-      } else if (cmd == "dump") {
+      } else if (cmd == "trace") {
+        auto enc = gpu.device.CreateCommandEncoder();
+        for (const auto& k : solver->encodeStepPerKernel(enc)) std::printf("%s %s\n", k.phase.c_str(), k.kernel.c_str());
+        auto cb = enc.Finish();
+        gpu.device.GetQueue().Submit(1, &cb);
+      } else if (cmd == "dump" || cmd == "hash") {
         std::string name; s >> name;
-        const auto phi = gpu.read(solver->phi(), 0, grid.cells() * 4);
-        const auto S = gpu.read(solver->scalarSlots(), 0, 4096 * 4);
-        const auto v = gpu.read(solver->displacement(), 0, solver->displacementFloats() * 4);
-        app::writeFile(out + "/" + name + ".phi", phi.data(), phi.size());
-        app::writeFile(out + "/" + name + ".S", S.data(), S.size());
-        app::writeFile(out + "/" + name + ".v", v.data(), v.size());
-      } else if (cmd == "hash") {  // fingerprints instead of files (cpp/tests/check.sh compares them with stored ones)
-        std::string name; s >> name;
-        const auto phi = gpu.read(solver->phi(), 0, grid.cells() * 4);
-        const auto S = gpu.read(solver->scalarSlots(), 0, 4096 * 4);
-        const auto v = gpu.read(solver->displacement(), 0, solver->displacementFloats() * 4);
-        std::printf("hash %s phi %016llx slots %016llx displacement %016llx\n", name.c_str(), (unsigned long long)app::fnv1a(phi.data(), phi.size()),
-                    (unsigned long long)app::fnv1a(S.data(), S.size()), (unsigned long long)app::fnv1a(v.data(), v.size()));
+        auto field = [&](const char* ext, const wgpu::Buffer& buf, uint64_t n) {
+          const auto data = gpu.readAs<float>(buf, 0, n);
+          for (auto x : data) if (!std::isfinite(x)) throw std::runtime_error("nonfinite value in " + name + ext);
+          if (cmd == "dump") app::writeFile(out + "/" + name + ext, data.data(), n * 4);
+          return (unsigned long long)app::fnv1a(data.data(), n * 4);
+        };
+        const auto phi = field(".phi", solver->phi(), grid.cells());
+        const auto slots = field(".S", solver->scalarSlots(), 4096);
+        const auto v = field(".v", solver->displacement(), solver->displacementFloats());
+        if (cmd == "hash") std::printf("hash %s phi %016llx slots %016llx displacement %016llx\n", name.c_str(), phi, slots, v);
       } else if (cmd == "render") {  // render W H studio|classic: fingerprint of the image of the current design
         topopt::RendererOptions ro;
         std::string look;
@@ -166,9 +157,6 @@ int main(int argc, char** argv) {
         const topopt::Stats st = app::readStats(gpu, *solver);
         std::printf("update %llu: J %.6f  C %.6f  vol %.6f  per %.6f  volFrac %.4f  res %.3e\n", (unsigned long long)st.iteration, st.J, st.C, st.vol,
                     st.per, st.volFrac, st.res);
-        if (params.sparse)
-          std::printf("sparse updates %llu, dense updates %llu, active tiles %.1f%%\n", (unsigned long long)st.sparseUpdates, (unsigned long long)st.denseUpdates,
-                      100 * st.activeFraction);
       } else if (cmd == "slots") {  // print scalar slots: slots i j k ...
         const std::vector<float> Sv = gpu.readAs<float>(solver->scalarSlots(), 0, 4096);
         std::printf("slots");

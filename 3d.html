@@ -20,8 +20,7 @@
   h1 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
   .stage { position: relative; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #f4f4f2; touch-action: none; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  #overlay { cursor: grab; }
-  #overlay.dragging { cursor: grabbing; }
+  #overlay { cursor: grab; user-select: none; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 14px; }
   button { font: inherit; font-weight: 600; padding: 7px 18px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); cursor: pointer; min-width: 96px; }
   button.paused, button.secondary { background: transparent; color: var(--accent); }
@@ -32,6 +31,7 @@
   .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #52514e; background: #f4f4f2; }
   .note { color: var(--ink2); margin-top: 18px; max-width: 760px; }
   .note p { margin: 8px 0; }
+  summary { cursor: pointer; }
   a { color: var(--accent); }
   @media (max-width: 640px) { .status { margin-left: 0; width: 100%; } }
 </style>
@@ -47,13 +47,22 @@
   <div class="controls">
     <button id="toggle" disabled>Pause</button>
     <button id="restart" class="secondary" disabled>Restart</button>
-    <label>Scene <select id="scene"><option value="base">Cantilever</option><option value="corners">Four corner supports</option><option value="deck">Bridge deck</option><option value="footbridge">Footbridge</option></select></label>
+    <label>Scene <select id="scene" disabled><option value="base">Cantilever</option><option value="corners">Four corner supports</option><option value="deck">Bridge deck</option><option value="footbridge">Footbridge</option></select></label>
     <label>Grid <select id="res"><option value="64">128×64×64</option><option value="128">256×128×128</option><option value="192">384×192×192</option><option value="256">512×256×256</option></select></label>
     <span class="status" id="status"></span>
   </div>
   <div class="note">
-    <p>Drag the load's handles to move it (the arrows move it along one axis, the center dot in the view plane). On the Footbridge scene, drag the spline's control handles to curve the deck or push the orange clearance box under the bridge. Drag anywhere else to orbit, scroll to zoom. Each frame shows the optimizer's current design, drawn directly as a volume (not smoothed, thresholded or cleaned up; while the optimizer works on its half-resolution grid, described below, that grid's design is interpolated to the display grid).</p>
-    <p>The design is a phase field following the model of Penzler, Rumpf and Wirth (material cost and stiffness both quadratic in the phase, Modica&ndash;Mortola perimeter with interfaces about three cells wide, no bound constraints). On the bridge, the deck under the load is a solid plate that moves with the load. The solver is the 3D version of the <a href="./">2D demo</a>: one multigrid-preconditioned CG step for the elasticity state per update, then a majorize&ndash;minimize design step on an upper bound that needs no extra solve. The page runs as many updates per frame as fit in about 14&nbsp;ms of GPU time, and at least one. A run starts on a grid of half the resolution for its first 200 updates. While that grid runs, the picture is its current design, interpolated linearly between the centres of its cells to the display grid and otherwise unchanged (add <code>?coarseview=blocks</code> to the address to see every coarse cell as eight cells instead). Then the design is interpolated to the full grid, with its interfaces narrowed to that grid's width and the displacement scaled to its energy minimum there, and continues on it. When you move the load, the deck's control handles or the clearance box, the optimizer goes back to the half-resolution grid, starting from the current design averaged over 2&times;2&times;2 cells: there an update costs a fraction and reshapes the design twice as far, and the picture shows that grid's design as during the opening. In the eight updates that follow a move, the design there changes only once the elasticity state is ten times as accurate as it otherwise has to be, and such an update takes up to four CG steps to get there: a move disturbs the state, and design steps that answer to that disturbance make thin members flicker while you drag. It returns to the full grid 40 updates after the last move. (On the coarse grid the footbridge deck is one coarse cell thick, and the space kept free above it reaches four coarse cells beyond its edges.) On the full grid, once most of the box is empty, an update works only on the parts of the grid around the material, with a margin for the smoothing of the objective's gradient (and one pass over the whole grid each time those parts are laid out anew), as long as the elasticity state is accurate enough for the design to move. When it is not, up to two updates in a row take one more CG step on those parts and leave the design as it is, provided the state misses that accuracy by a factor of at most four, or the error estimate cannot be trusted because the design has reached the edge of those parts (they are then laid out anew at once, otherwise after every fourth of these updates); after that an update works on the whole grid again. The displacement of the empty rest is brought up to date at every sixteenth CG step. While the state is more than twenty times as accurate as the design step needs, only every third of these updates takes the CG step; the other two take the design step alone. The default 512×256×256 grid (34 million elements, 100 million unknowns) needs about 3&nbsp;GB of GPU memory, 4&nbsp;GB on the Footbridge scene; pick a smaller grid from the selector above on smaller GPUs.</p>
+    <p id="loadHelp">Drag an arrow to move the load along one axis, a square to move it in a plane, or the center dot to follow the screen. <span id="deckHelp" hidden>The green arrow adjusts the deck height. The wide load leaves little room for sideways movement.</span></p>
+    <p id="bridgeHelp" hidden>Hover over or tap a white deck point or the orange clearance handle. Drag an arrow along one axis or a square in a plane. Drag the point itself to move across the deck. Click the background to hide the controls.</p>
+    <p>Drag the background to orbit and scroll to zoom.</p>
+    <p>The 512×256×256 grid has 34 million elements and about 100 million unknowns. Allow about 4&nbsp;GB of GPU memory. Select a smaller grid for faster interaction on a smaller GPU.</p>
+    <details>
+      <summary>How the design updates</summary>
+      <p>Like the <a href="./">2D demo</a>, this uses the phase-field model of Penzler, Rumpf and Wirth. Material cost and stiffness grow quadratically with the amount of material in a cell. A perimeter penalty discourages fine branches and gives the surface a transition about three cells wide.</p>
+      <p>The solver alternates between estimating how the structure deforms and changing its shape. The shape update uses the estimated stresses to identify where adding material would reduce deformation the most. Right after an edit, the solver takes smaller steps while it catches up with the new load.</p>
+      <p>During a drag, most work happens on a coarser grid. The structure follows the load while its supports stay fixed. The solver adds changes from the coarse grid to the fine design, preserving details away from the moving surface. When you let go, it returns to the fine grid to refine the joints and surfaces.</p>
+      <p>On the fine grid, the solver concentrates work near material, loads and highly strained regions. A smooth displacement correction still reaches the entire domain. The page adjusts the number of updates per frame to the measured GPU time.</p>
+    </details>
     <p><a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
   </div>
 </main>

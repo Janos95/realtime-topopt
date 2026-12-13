@@ -1,43 +1,67 @@
-// Solver kernel family 'downphi'. Flags: MASK (0 | 1 | 2).
-// The design of a grid of twice the resolution on this grid: every cell the mean of its eight fine cells. Where the
-// fine grid holds prescribed material (MASK 1: the load pad, a box; MASK 2: the region mask), the mean is taken over
-// the design that the prescribed material covers (the fine grid's saved values), so that this grid starts from the
-// free design and imposes its own pad or regions on it.
-struct U { nx: u32, ny: u32, nz: u32, n: u32 };  // this (the coarse) grid
+struct U { nex: u32, ney: u32, nez: u32 };
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PHIF: array<f32>;
+#if DOWN
 @group(0) @binding(2) var<storage, read_write> PHI: array<f32>;
-#if MASK == 1
-struct PadU { x0: u32, x1: u32, y0: u32, y1: u32, z0: u32, z1: u32, en: u32, p0: u32 };
-@group(0) @binding(3) var<storage, read> SAVE: array<f32>;
-@group(0) @binding(8) var<uniform> PAD: PadU;
+@group(0) @binding(4) var<storage, read_write> BASE: array<f32>;
+@group(0) @binding(5) var<storage, read_write> ANCHOR: array<f32>;
+#else
+@group(0) @binding(2) var DELTA: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(4) var<storage, read> BASE: array<f32>;
 #endif
-#if MASK == 2
+#include "solver/inc/mask.wgsl"
+
+#if DOWN
+#if MASK != 0
 @group(0) @binding(3) var<storage, read> SAVE: array<f32>;
-@group(0) @binding(8) var<storage, read> REG: array<u32>;
+#endif
+fn fineAt(x: u32, y: u32, z: u32) -> f32 {
+  let i = (z * P.ney + y) * P.nex + x;
+#if MASK == 1
+  if (insidePad(x, y, z)) {
+    let sx = PAD.x1 - PAD.x0 + 1u; let sy = PAD.y1 - PAD.y0 + 1u;
+    let t = SAVE[(x - PAD.x0) + ((y - PAD.y0) + (z - PAD.z0) * sy) * sx];
+    return beneath(y, PHIF[i], t);
+  }
+#elif MASK == 2
+  if (inPad(x, y, z)) { return SAVE[i]; }
+#endif
+  return PHIF[i];
+}
 #endif
 
-fn fineAt(x: u32, y: u32, z: u32) -> f32 {
-  let fnx = 2u * P.nx; let fny = 2u * P.ny;
-  let idx = (z * fny + y) * fnx + x;
+@compute @workgroup_size(64, 4, 1)
+fn main(@builtin(global_invocation_id) q: vec3u) {
+#if DOWN
+  let size = vec3u(P.nex, P.ney, P.nez) / 2u;
+#else
+  let size = vec3u(P.nex, P.ney, P.nez);
+#endif
+  if (any(q >= size)) { return; }
+  let i = (q.z * size.y + q.y) * size.x + q.x;
+#if DOWN
+  let base = 2u * q;
+  var sum = 0.0;
+  for (var j = 0u; j < 8u; j++) {
+    let p = base + vec3u(j & 1u, (j >> 1u) & 1u, j >> 2u);
+    let f = fineAt(p.x, p.y, p.z);
+    ANCHOR[(p.z * P.ney + p.y) * P.nex + p.x] = f;
+    sum += f;
+  }
+  let avg = 0.125 * sum;
+  PHI[i] = avg;
+  BASE[i] = avg;
+#else
+  // Only free cells contribute to the correction. Include prescribed
+  // material in the surface profile so struts meet the underside.
+  let w = select(1.0, 0.0, inPad(q.x, q.y, q.z));
+  let v = PHIF[i];
+  var d = v - BASE[i];
 #if MASK == 1
-  if (PAD.en != 0u && x >= PAD.x0 && x <= PAD.x1 && y >= PAD.y0 && y <= PAD.y1 && z >= PAD.z0 && z <= PAD.z1) {
-    let sx = PAD.x1 - PAD.x0 + 1u; let sy = PAD.y1 - PAD.y0 + 1u;
-    return SAVE[(x - PAD.x0) + ((y - PAD.y0) + (z - PAD.z0) * sy) * sx];
+  if (underside(q.y) && insidePad(q.x, q.y, q.z)) {
+    d = beneath(q.y, v, BASE[i]) - BASE[i];
   }
 #endif
-#if MASK == 2
-  if (((REG[idx >> 4u] >> ((idx & 15u) * 2u)) & 3u) != 0u) { return SAVE[idx]; }
+  textureStore(DELTA, q, vec4f(d * w, v, w, 0.0));
 #endif
-  return PHIF[idx];
-}
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  let i = g.x + g.y * nw.x * 256u;
-  if (i >= P.n) { return; }
-  let x = 2u * (i % P.nx); let y = 2u * ((i / P.nx) % P.ny); let z = 2u * (i / (P.nx * P.ny));
-  let s = (fineAt(x, y, z) + fineAt(x + 1u, y, z)) + (fineAt(x, y + 1u, z) + fineAt(x + 1u, y + 1u, z))
-        + (fineAt(x, y, z + 1u) + fineAt(x + 1u, y, z + 1u)) + (fineAt(x, y + 1u, z + 1u) + fineAt(x + 1u, y + 1u, z + 1u));
-  PHI[i] = 0.125 * s;
 }
