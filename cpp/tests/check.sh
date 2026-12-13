@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression check of the library against stored fingerprints: scripted solver sessions (all four demo scenes, load
-# and region drags, f16 and f32 work vectors), rendered images and the recorder's composited frames.
+# and region drags, packed and f32 work vectors), rendered images and the recorder's composited frames.
 #   cpp/tests/check.sh [build dir] [--update]        default build dir: cpp/build/ref
 # Fingerprints depend on the Dawn revision and GPU driver (see cpp/README.md).
 # --update rewrites them after an intended change. The numerical tests are portable.

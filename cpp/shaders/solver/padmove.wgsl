@@ -1,5 +1,6 @@
 // Solver kernel family 'padmove'. Flags: MODE (restore | save).
-#include "solver/inc/design.wgsl"
+#include "solver/inc/grid.wgsl"
+#include "solver/inc/mask.wgsl"
 
 @group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read_write> SAVE: array<f32>;

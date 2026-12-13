@@ -47,8 +47,8 @@ struct Args {
                "  --bench [--block B]           GPU ms per update from timestamp queries, blocks of B updates (default 5)\n"
                "  --profile                     GPU ms per solver phase and renderer stage at the end\n"
                "  --sparse 0|1                  local fine-grid smoothing (default 1)\n"
-               "  --coarse-start N              the first N updates at half the resolution (default 144, 0 disables)\n"
-               "  --coarse-move N               N updates at half the resolution after a move of the controls (default 48; 0: off)\n"
+               "  --coarse-start N              the first N updates at half the resolution (default 120, 0 disables)\n"
+               "  --coarse-move N               up to N half-resolution updates after a move of the controls (default 32; 0: off)\n"
                "  --png FILE                    still of the final design\n"
                "  --video FILE [--fps F] [--realtime] [--timing-runs R] [--orbit] [--ffmpeg PATH]\n"
                "  --size WxH                    image size (default 1280x720)   --look studio|classic\n");

@@ -2,98 +2,105 @@
 // threads write adjacent columns, including at the edges of a partial tile.
 #include "solver/inc/region.wgsl"
 #include "solver/inc/ribbon.wgsl"
+// RegionPass in solver.cpp. An initial prescribed region covers void.
+@group(0) @binding(0) var<uniform> mode: u32;
 @group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read_write> PHISAVE: array<f32>;
 @group(0) @binding(3) var<storage, read_write> REG: array<u32>;
 
-fn hit(pr: Prim, p: vec3f) -> bool {
-  let kind = pr.info.x;
-  if (kind == 1u) {
-    return all(p >= pr.a.xyz) && all(p <= pr.b.xyz);
-  } else if (kind == 3u) {
-    let ab = pr.b.xyz - pr.a.xyz;
-    let len2 = dot(ab, ab);
-    var u = 0.0;
-    if (len2 > 1e-12) { u = clamp(dot(p - pr.a.xyz, ab) / len2, 0.0, 1.0); }
-    let q = p - (pr.a.xyz + u * ab);
-    return dot(q, q) <= pr.a.w * pr.a.w;
-  } else if (kind == 4u) {
-    let q = p - pr.a.xyz;
-    return dot(q, q) <= pr.a.w * pr.a.w;
-  }
-  return false;
+// Mask of the cells within the half-open integer interval [lo, hi).
+fn span(lo: i32, hi: i32, y: i32) -> u32 {
+  let a = max(0, lo - y);
+  let b = min(32, hi - y);
+  if (a >= b) { return 0u; }
+  return (0xffffffffu << u32(a)) & (0xffffffffu >> u32(32 - b));
 }
 
-// Role 0 explicitly frees a cell. A miss must still test earlier primitives.
-const MISS = 3u;
-struct Cell { code: u32, phase: f32 }
-fn ribbonCell(col: Column, ey: u32) -> Cell {
-  if (col.index < 64u) {
-    let pr = R.prims[col.index];
-    let hw = pr.a.w;
-    let depth = col.top - f32(ey);
-    if (col.d2 <= hw * hw && depth > 0.0 && i32(ey) >= col.bottom) {
-      let role = pr.info.y;
-      return Cell(role, select(0.0, sqrt(min(1.0, depth)), role == 1u));
-    }
-    let hr = f32(pr.info.w & 0xffffu);
-    if (f32(ey) >= round(col.top) && f32(ey) < round(col.top) + hr) {
-      let frac = pr.info.w >> 16u;
-      let hrWidth = hw * select(1.0, f32(frac) * 0.001, frac > 0u);
-      if (col.d2 <= hrWidth * hrWidth) { return Cell(2u, 0.0); }
-    }
+// The first cell center above a height. The lower box face is inclusive.
+fn cut(h: f32, upper: bool) -> i32 {
+  let i = clamp(i32(h / R.h), -1, i32(R.ney));
+  let c = (f32(i) + 0.5) * R.h;
+  return i + i32(c < h || (upper && c == h));
+}
+
+fn bits(pr: Prim, p: vec2f, y: i32) -> u32 {
+  if (pr.info.x == 1u) {
+    if (any(p < pr.a.xz) || any(p > pr.b.xz)) { return 0u; }
+    return span(cut(pr.a.y, false), cut(pr.b.y, true), y);
   }
-  return Cell(MISS, 0.0);
+  // A sphere is the zero-length capsule (the host repeats a).
+  let ab = pr.b.xyz - pr.a.xyz;
+  let len2 = dot(ab, ab);
+  var word = 0u;
+  for (var j = 0; j < min(32, i32(R.ney) - y); j++) {
+    let cy = min((f32(y + j) + 0.5) * R.h, 1.0);
+    let point = vec3f(p.x, cy, p.y);
+    var t = 0.0;
+    if (len2 > 1.e-12) { t = clamp(dot(point - pr.a.xyz, ab) / len2, 0., 1.); }
+    let d = point - (pr.a.xyz + t * ab);
+    if (dot(d, d) <= pr.a.w * pr.a.w) { word |= 1u << u32(j); }
+  }
+  return word;
 }
 
 @compute @workgroup_size(32, 1, 4)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= R.nex || g.z >= R.nez) { return; }
-  let base = g.y * 32u;
-  let word = regionWord(vec3u(g.x, base, g.z), R.nex, R.ney);
-  let oldWord = REG[word];
-  let px = (f32(g.x) + 0.5) * R.h;
-  let pz = (f32(g.z) + 0.5) * R.h;
-  let inside = R.count > 0u && px >= R.aabbMin.x && px <= R.aabbMax.x &&
-    pz >= R.aabbMin.z && pz <= R.aabbMax.z &&
-    (f32(base) + 31.5) * R.h >= R.aabbMin.y && (f32(base) + 0.5) * R.h <= R.aabbMax.y;
-  if (!inside && oldWord == 0u) { return; }
-  var column = Column(64u, 1e30, 0.0, 0);
-  var mask = vec2u(0u);
-  if (inside) {
-    column = ribbonAt(px, pz, false);
-    mask = R.other;
-  }
-  var newWord = 0u;
-  for (var c = 0u; c < min(32u, R.ney - base); c++) {
-    let ey = base + c;
-    let point = vec3f(px, (f32(ey) + 0.5) * R.h, pz);
-    var cell = ribbonCell(column, ey);
-    // Later primitives win. Check potential overrides in reverse order.
-    var m = mask;
+  let p = (vec2f(g.xz) + 0.5) * R.h;
+  let col = ribbonAt(p.x, p.y, false);
+  var prims = R.other;
+  if (col.index < 64u) { prims[col.index >> 5u] |= 1u << (col.index & 31u); }
+  for (var y = 0; y < i32(R.ney); y += 32) {
+    let i = regionWord(vec3u(g.x, u32(y), g.z), R.nex, R.ney);
+    let old = REG[i];
+    var occupied = 0u;
+    var solid = 0u;
+    var partial = 0u;
+    // Apply the non-ribbon primitives and the nearest ribbon in order.
+    var m = prims;
     while (any(m != vec2u(0u))) {
-      let j = select(0u, 1u, m.y != 0u);
-      let bit = firstLeadingBit(m[j]);
-      let k = (j << 5u) + bit;
-      if (cell.code != MISS && k < column.index) { break; }
+      let j = select(1u, 0u, m.x != 0u);
+      let k = 32u * j + firstTrailingBit(m[j]);
+      m[j] &= m[j] - 1u;
       let pr = R.prims[k];
-      if (hit(pr, point)) {
-        cell = Cell(pr.info.y, select(0.0, 1.0, pr.info.y == 1u));
-        break;
+      var h = 0u;
+      if (k == col.index) {
+        let hw = pr.a.w;
+        let extra = pr.info.w;
+        let width = hw * select(1., 0.001 * f32(extra >> 16u), extra >= 65536u);
+        let top = i32(round(col.top));
+        if (col.d2 <= width*width) {
+          let room = span(top, top + i32(extra & 65535u), y);
+          occupied |= room;
+          solid &= ~room;
+        }
+        if (col.d2 <= hw*hw) {
+          h = span(col.bottom, i32(ceil(col.top)), y);
+          if (pr.info.y == 1u) { partial = h; }
+        }
+      } else {
+        h = bits(pr, p, y);
+        partial &= ~h;
       }
-      m[j] ^= 1u << bit;
+      occupied = select(occupied | h, occupied & ~h, pr.info.y == 0u);
+      solid = select(solid & ~h, solid | h, pr.info.y == 1u);
     }
-    let bit = 1u << c;
-    let wasFixed = (oldWord & bit) != 0u;
-    let idx = (g.z * R.ney + ey) * R.nex + g.x;
-    if (cell.code != MISS && cell.code != 0u) {
-      newWord |= bit;
-      if (R.initOnly == 1u) { PHISAVE[idx] = 0.0; }
-      else if (!wasFixed || R.initOnly == 2u) { PHISAVE[idx] = PHI[idx]; }
-      PHI[idx] = cell.phase;
-    } else if (wasFixed && R.initOnly == 0u) {
-      PHI[idx] = PHISAVE[idx];
+    occupied &= span(0, i32(R.ney), y);
+    if (old != occupied) { REG[i] = occupied; }
+    var cells = occupied | select(0u, old, mode == 0u);
+    while (cells != 0u) {
+      let j = firstTrailingBit(cells);
+      let b = 1u << j;
+      let iy = u32(y) + j;
+      let idx = (g.z * R.ney + iy) * R.nex + g.x;
+      if ((occupied & b) != 0u) {
+        if (mode == 1u) { PHISAVE[idx] = 0.0; }
+        else if ((old & b) == 0u || mode == 2u) { PHISAVE[idx] = PHI[idx]; }
+        PHI[idx] = select(f32((solid & b) != 0u), sqrt(min(1.0, max(0., col.top - f32(iy)))), (partial & b) != 0u);
+      } else {
+        PHI[idx] = PHISAVE[idx];
+      }
+      cells &= cells - 1u;
     }
   }
-  if (newWord != oldWord) { REG[word] = newWord; }
 }

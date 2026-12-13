@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     } else solver.setLoad(sc->load);
     solver.init();
     app::runUntilReady(gpu, solver);
-    std::printf("%s %ux%ux%u, f16 work vectors %d, %.0f MiB of solver buffers\n", sc->key.c_str(), grid.nx, grid.ny, grid.nz, int(params.f16Krylov),
+    std::printf("%s %ux%ux%u, packed nodal vectors %d, %.0f MiB of solver buffers\n", sc->key.c_str(), grid.nx, grid.ny, grid.nz, int(params.f16Krylov),
                 double(solver.bufferBytes()) / 1048576.0);
 
     const uint32_t cap = 256;

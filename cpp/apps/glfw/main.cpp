@@ -7,8 +7,8 @@
 //                 [--replay | --selftest]  scripted mouse session with pacing report, or a shorter smoke test
 //                 [--platform x11|wayland]   window system (default: GLFW's choice)
 //                 [--present fifo|mailbox|immediate]   fifo (default) waits for the display's refresh
-//                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 144)
-//                 [--coarse-move N]      N updates at half the resolution after a move of the controls (default 48)
+//                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 120)
+//                 [--coarse-move N]      up to N half-resolution updates after a move of the controls (default 32)
 //
 // Every frame shows the optimizer's current iterate. The adaptive scheduler runs at least one update
 // per frame and uses GPU timestamps to estimate how many more fit in the budget.
@@ -304,10 +304,16 @@ struct App {
     needVolume = true;
   }
 
-  void configureSurface() {
-    int w = 0, h = 0;
+  bool updateSize() {
+    int w, h;
     glfwGetFramebufferSize(window, &w, &h);
-    fbW = uint32_t(std::max(1, w)); fbH = uint32_t(std::max(1, h));
+    const auto width = uint32_t(std::max(1, w)), height = uint32_t(std::max(1, h));
+    if (fbW == width && fbH == height) return false;
+    fbW = width; fbH = height;
+    return true;
+  }
+
+  void configureSurface() {
     wgpu::SurfaceConfiguration cfg;
     cfg.device = gpu.device;
     cfg.format = format;
@@ -574,6 +580,23 @@ struct App {
   }
 
   bool frame() {  // true after presenting a frame with the solver ready
+    wgpu::SurfaceTexture st;
+    surface.GetCurrentTexture(&st);
+    // Acquiring a frame can wait for a refresh. Sample the mouse
+    // after this wait, before encoding any work for that frame.
+    glfwPollEvents();
+    const bool resized = updateSize();
+    const bool valid = st.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+                       st.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal;
+    if (resized || !valid) {
+      if (!valid && ++surfaceFailures == 300) std::fprintf(stderr, "the surface gives no texture (status %d); still trying\n", int(st.status));
+      st.texture = nullptr;
+      configureSurface();
+      if (resized) createRenderer();
+      return false;
+    }
+    surfaceFailures = 0;
+
     gpu.instance.ProcessEvents();
     solver->update();
     for (TsRead& t : tsPool) {
@@ -595,22 +618,14 @@ struct App {
       fpsT0 = readyAt = now; frames = updCount = 0; lastFrameT = -1;
       frameMs.clear(); gpuMs.clear(); reportUpdates0 = updates;
     }
-    const bool edited = pendingLoad || pendingFB;
+    // Consume edits only after acquiring a frame to show them.
+    const bool edited = drag.handle >= 0 || pendingLoad || pendingFB;
     if (ready && pendingLoad) { solver->setLoad(load); pendingLoad = false; needVolume = true; }
     if (ready && fb && pendingFB) {  // moved handles: the new regions are evaluated at the start of this frame's update
       fb->rebuild(grid.ny);
       solver->setPrimitives(fb->prims, {.ribbonLoad = true, .totalF = fb->cfg.totalF});
       pendingFB = false; needVolume = true;
     }
-
-    wgpu::SurfaceTexture st;
-    surface.GetCurrentTexture(&st);
-    if (st.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal && st.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
-      if (++surfaceFailures == 300) std::fprintf(stderr, "the surface gives no texture (status %d); still trying\n", int(st.status));
-      configureSurface();
-      return false;
-    }
-    surfaceFailures = 0;
     uint32_t kUsed = sched.beginFrame(ready && running, edited);
     wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
     TsRead* ts = nullptr;
@@ -822,6 +837,7 @@ int run(const Args& args) {
     if (caps.formats[i] == wgpu::TextureFormat::BGRA8Unorm || caps.formats[i] == wgpu::TextureFormat::RGBA8Unorm) { app.format = caps.formats[i]; break; }
   if (app.format == wgpu::TextureFormat::Undefined) throw std::runtime_error("the surface offers no 8-bit unorm format");
   app.createPipelines();
+  app.updateSize();
   app.configureSurface();
 
   glfwSetWindowUserPointer(app.window, &app);
@@ -850,22 +866,16 @@ int run(const Args& args) {
     glfwSetScrollCallback(app.window, [](GLFWwindow* w, double, double dy) { static_cast<App*>(glfwGetWindowUserPointer(w))->onScroll(dy); });
   }
   glfwSetKeyCallback(app.window, [](GLFWwindow* w, int key, int, int action, int) { if (action == GLFW_PRESS) static_cast<App*>(glfwGetWindowUserPointer(w))->onKey(key); });
-  glfwSetFramebufferSizeCallback(app.window, [](GLFWwindow* w, int, int) {
-    App* a = static_cast<App*>(glfwGetWindowUserPointer(w));
-    a->configureSurface();
-    if (a->solver) a->createRenderer();
-  });
 
   app.createSolver();
   app.fpsT0 = glfwGetTime();
   bool complete = false;
   while (!glfwWindowShouldClose(app.window)) {
-    if (!app.running && app.solver->ready() && args.report <= 0) glfwWaitEventsTimeout(0.5);
-    else glfwPollEvents();
     if (!app.frame()) continue;
     if (args.replayStride) {
       if (app.replay()) { complete = true; break; }
     } else if (args.report > 0 && glfwGetTime() - app.readyAt >= args.report) break;
+    else if (!app.running && args.report <= 0) glfwWaitEventsTimeout(0.5);
   }
   if (complete) app.checkReplay();
   if (args.report > 0 || args.replayStride == 1) app.report();

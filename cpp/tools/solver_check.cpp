@@ -6,6 +6,7 @@
 //   support x0 y0 z0 x1 y1 z1                        load cx cy cz w wz F     (wz < 0: not set; also moves the load later)
 //   init                                             steps n
 //   trace            run one step, print its kernels
+//   controls         apply edits while paused
 //   clear            release prescribed regions and reinstate the patch load
 //   dump <name>      phi, scalar slots and displacement to <outdir>/<name>.{phi,S,v}
 //   hash <name>      their fingerprints on stdout;  render W H studio|classic  fingerprint of a rendered image
@@ -111,9 +112,10 @@ int main(int argc, char** argv) {
       } else if (cmd == "steps") {
         int n = 0; s >> n;
         step(n);
-      } else if (cmd == "trace") {
+      } else if (cmd == "trace" || cmd == "controls") {
         auto enc = gpu.device.CreateCommandEncoder();
-        for (const auto& k : solver->encodeStepPerKernel(enc)) std::printf("%s %s\n", k.phase.c_str(), k.kernel.c_str());
+        if (cmd == "controls") solver->encodeControls(enc);
+        else for (const auto& k : solver->encodeStepPerKernel(enc)) std::printf("%s %s\n", k.phase.c_str(), k.kernel.c_str());
         auto cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
       } else if (cmd == "dump" || cmd == "hash") {

@@ -188,8 +188,7 @@ int main(int argc, char** argv) {
     app::Gpu gpu = app::createGpu({.verbose = true});
     if (!gpu.timestamps) throw std::runtime_error("this device has no timestamp queries");
 
-    // the page's solver for the footbridge scene (f32 work vectors in the state solver: thin loaded plates stall the
-    // f16 iteration)
+    // Match the page's footbridge settings.
     const app::Scene* scene = app::findScene("footbridge");
     if (!scene) throw std::logic_error("no footbridge scene");
     topopt::Solver solver(gpu.device, grid, app::solverParams(*scene, grid.ny));

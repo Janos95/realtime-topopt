@@ -148,7 +148,7 @@ void startScene(const app::Scene* sc) {
   }
 }
 
-void frame(double now) {
+void frame(double now, bool dragging) {
   WebApp& a = *A;
   a.rafCount++;
   if (a.failed || !a.solver) return;
@@ -181,7 +181,7 @@ void frame(double now) {
   } else if (*a.rbState != 0) {
     return;
   }
-  uint32_t kUsed = a.sched.beginFrame(a.running, a.pendingLoad || hasPendingFB);
+  uint32_t kUsed = a.sched.beginFrame(a.running, dragging || a.pendingLoad || hasPendingFB);
   if (a.pendingLoad) {
     a.solver->setLoad(a.load);
     a.pendingLoad = false; a.viewDirty = true; a.needVolume = true;
@@ -354,9 +354,12 @@ EMSCRIPTEN_KEEPALIVE const double* tp_drag_position(double w, double h, double x
   return p.data();
 }
 EMSCRIPTEN_KEEPALIVE bool tp_fb_move(int i, double x, double y, double z) {
-  if (!A || !A->fb || !A->fb->move(i, {x, y, z}, A->grid)) return false;
-  A->fb->rebuild(A->grid.ny);
-  A->pendingFB = true;
+  if (!A || !A->fb) return false;
+  if (A->fb->move(i, {x, y, z}, A->grid)) {
+    A->fb->rebuild(A->grid.ny);
+    A->pendingFB = true;
+  } else if (i >= 0) return false;
+  A->viewDirty = true;
   return true;
 }
 EMSCRIPTEN_KEEPALIVE void tp_fb_highlight(int on) {
@@ -383,9 +386,9 @@ EMSCRIPTEN_KEEPALIVE const char* tp_fb_json() {
 EMSCRIPTEN_KEEPALIVE void tp_set_running(int running) { if (A) A->running = running != 0; }
 // asks for fresh statistics (objective, material fraction); they show up in tp_status a little later
 EMSCRIPTEN_KEEPALIVE void tp_request_stats() { if (A && A->solver && !A->busy && !A->failed) A->solver->requestStats(); }
-EMSCRIPTEN_KEEPALIVE void tp_frame(double now) {
+EMSCRIPTEN_KEEPALIVE void tp_frame(double now, int dragging) {
   if (!A) return;
-  try { frame(now); } catch (const std::exception& e) { fail(std::string("Error: ") + e.what()); }
+  try { frame(now, dragging != 0); } catch (const std::exception& e) { fail(std::string("Error: ") + e.what()); }
 }
 // scenes for the page's controls: [{key, name, footbridge, load: {cx, cy, cz, w, wz, F}, cam: {az, el, dist, fov, target}}]
 EMSCRIPTEN_KEEPALIVE const char* tp_scenes_json() {

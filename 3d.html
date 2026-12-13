@@ -59,7 +59,7 @@
     <details>
       <summary>How the design updates</summary>
       <p>Like the <a href="./">2D demo</a>, this uses the phase-field model of Penzler, Rumpf and Wirth. Material cost and stiffness grow quadratically with the amount of material in a cell. A perimeter penalty discourages fine branches and gives the surface a transition about three cells wide.</p>
-      <p>The solver alternates between estimating how the structure deforms and changing its shape. The shape update uses the estimated stresses to identify where adding material would reduce deformation the most. Right after an edit, the solver takes smaller steps while it catches up with the new load.</p>
+      <p>The solver updates the shape and the estimated deformation together. Each grid passes two questions to the next coarser grid. Where are the forces out of balance? Where would adding or removing material improve the design? The answers guide changes back on the finer grids.</p>
       <p>During a drag, most work happens on a coarser grid. The structure follows the load while its supports stay fixed. The solver adds changes from the coarse grid to the fine design, preserving details away from the moving surface. When you let go, it returns to the fine grid to refine the joints and surfaces.</p>
       <p>On the fine grid, the solver concentrates work near material, loads and highly strained regions. A smooth displacement correction still reaches the entire domain. The page adjusts the number of updates per frame to the measured GPU time.</p>
     </details>

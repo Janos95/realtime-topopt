@@ -71,13 +71,15 @@ inline bool moveLoad(topopt::Load& load, const Vec3& point, const topopt::Grid& 
 inline topopt::SolverParams& demoOptions() {
   static auto options = [] {
     topopt::SolverParams p;
-    p.coarseStart = 144;
-    p.coarseOnMove = 48;
+    p.coarseStart = 120;
+    p.scaleMax = 1.25;
+    p.coarseOnMove = 32;
     p.coarseVoidStrip = 4;
     p.followLoad = true;
     p.deferShow = true;
     p.sparse = true;
-    p.stateEvery = 5;
+    p.sparsePhiTol = 0.01;
+    p.stateEvery = 3;
     return p;
   }();
   return options;
@@ -106,15 +108,18 @@ struct FootbridgeState {
     samples = std::move(b.samples);
     arrows = std::move(b.arrows);
   }
-  // A negative index selects the clearance box. Ignore motion against a stop.
+  // Return whether the solver needs a new mask. Keep drawing the box
+  // while it is parked outside the domain (negative handle index).
   bool move(int index, const Vec3& p, const topopt::Grid& grid) {
     if (index < 0) {
       auto& b = cfg.clearBox;
       const Vec3 old{b.cx, b.cy, b.cz};
+      auto inside = [&] { return b.lo()[2] < grid.lz() && b.hi()[2] > 0; };
+      const bool wasInside = inside();
       b.cx = std::clamp(p[0], 0.25, grid.lx() - 0.25);
       b.cy = std::clamp(p[1], b.sy / 2, 0.75);
       b.cz = std::clamp(p[2], -0.55, grid.lz() + 0.75);
-      return old != Vec3{b.cx, b.cy, b.cz};
+      return (wasInside || inside()) && old != Vec3{b.cx, b.cy, b.cz};
     }
     // Keep the span ordered, including after dragging past the next handle.
     const size_t i = size_t(index);

@@ -37,8 +37,8 @@ struct UpdateScheduler {
 
   uint32_t beginFrame(bool running = true, bool edited = false) {
     if (!running) return 0;
-    // Show each new pose promptly. Repeatedly optimizing a transient
-    // load can erase a member before the pointer reaches its goal.
+    // Keep a single update while a handle is held, even between mouse
+    // events. Extra steps at a transient load can erase a support.
     if (edited && !manual) return 1;
     acc += kf;
     const auto count = uint32_t(std::floor(acc));

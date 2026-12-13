@@ -73,23 +73,33 @@ fraction is solid and the rest is free to grow or lose material.
 
 ### One hierarchy for displacement and design
 
-`Solver` owns one set of geometric levels. Each level that can host an optimization update keeps its
-design and displacement. The levels share the elasticity operator, work vectors and scratch storage.
-An update starts at the requested resolution and uses the remaining coarser levels.
+`Solver` uses a coupled full approximation scheme (FAS) on one geometric hierarchy. Each level
+that can start a cycle keeps its nodal displacement and the material phase in each cell.
+The levels share the element operator, work vectors and scratch storage.
 
-1. Relax equilibrium with a matrix-free Q1 V-cycle. Restrict the residual, smooth with block Jacobi
-   and a Chebyshev polynomial, then interpolate the correction. A one-sweep level can reuse the previous
-   correction in its output buffer. Scale the displacement along its current direction to minimize
-   potential energy. The persistent state is f32. `f16Krylov` packs temporary correction vectors
-   with a shared exponent per node.
-2. Hold the estimated stresses fixed. For a trial phase `x` the local compliance term has the form
-   `a / E(x)`, where `a` comes from the current element energy. Add the volume and interface terms.
-   Restrict the weighted gradient with the transpose of trilinear interpolation, compute a damped
-   direction one level down, interpolate it and smooth it with a diagonal Newton step. The update
-   also writes the next stiffness field. No trial elasticity solves or CPU decisions are needed.
-3. Reduce relaxation when the elastic correction is large or the load has just moved. The complementary
-   energy bounds compliance for equilibrated stresses. A single V-cycle gives approximate stresses,
-   so an individual update can still increase the objective.
+1. At the starting level, compute the imbalance of forces, the design gradient and the costs
+   in a single element sweep. For fixed material the best displacement scale along the current
+   direction is `(f·u)/(u·K u)`. The cycle applies part of this change because the grid
+   corrections also adjust displacement. Large imbalances slow the material update.
+2. Going down, inject displacement and average stiffness. Use at least three quarters of
+   the RMS stiffness to retain the effect of a thin member crossing a soft region.
+   Restrict the force imbalance with
+   the transpose of trilinear interpolation and average the design gradient. These two defects
+   define shifted coarse equations whose values at zero change reproduce the restricted fine
+   defects. A local model predicts a material increment. Include its effect on both defects
+   before descending again. Use a Chebyshev polynomial for displacement at the smallest level.
+3. Going up, use work between the old and interpolated displacements to correct the material.
+   Include the resulting stiffness change in the block Jacobi step for displacement. At the
+   starting level, smooth the remaining design error with a
+   diagonal Newton step on the fixed-stress cost `a / E(x)` plus volume and interface penalties.
+   With exact equilibrium this cost bounds compliance. The live cycle is approximate and
+   individual updates may increase the objective. It does no global design line search.
+
+The phase and the smooth part of the displacement use f32. The local displacement and
+correction vectors use three signed 18-bit components with a shared exponent per node.
+Set `f16Krylov = false` to store those vectors in f32. The option retains its original name.
+The previous displacement increment fits in the spare word alongside the smooth field.
+The GPU runs the whole cycle without a CPU decision between passes.
 
 `coarseStart` selects the length of the initial coarse visit. `coarseStart2` uses quarter resolution
 for the first part of that visit. An edit can start another visit of up to `coarseOnMove` updates,
@@ -100,9 +110,10 @@ toward the supports. This assumes one of the demo support layouts described in `
 On entry, store the fine field and the restriction of its free phase. On return, interpolate the
 **change** relative to that restriction. An unchanged coarse field gives a zero correction.
 Where the interface moves, the interpolant accounts for the change in cell size. Reapply the
-prescribed geometry at each level. With `deferShow`, call `encodeShow` once after all the updates
-for a frame. `phi()` always refers to the same full-size buffer. Displaying an intermediate iterate
-does not consume the saved detail.
+prescribed geometry at each level. While paused, use `encodeControls` to apply edits on the
+same grids without advancing the optimizer. With `deferShow`, call `encodeShow` once after
+the frame's controls or updates. `phi()` always refers to the same full-size buffer. Displaying
+an intermediate iterate does not consume the saved detail.
 
 With `sparse`, 4×4×4 bricks containing material, a patch load or appreciable sampled strain
 activate nearby work plus a halo. The displacement has a local term and a smooth term interpolated
@@ -123,16 +134,16 @@ The [public header](include/topopt/solver.h) lists the remaining parameters and 
   opening grid and scaled between levels in unit-element coordinates. Its value depends on
   that initial discretization. Use the same normalization when comparing runs.
   `Stats::J` combines a variational estimate of compliance from the last state cycle with the volume
-  and perimeter evaluated at the start of a design update. To compare designs, freeze the phase
+  and perimeter evaluated at the start of that same cycle. To compare designs, freeze the phase
   (`scaleMax = 0`), disable sparse work, finish any coarse visit and converge the state with fixed data.
 - `init()`, `requestStats()` and the diagnostic `displacement()` snapshot submit their own commands.
-  Read a snapshot before recording more work. It uses shared scratch storage and includes row padding.
+  A snapshot uses a separate buffer allocated on demand, with each row padded to 16 floats.
   Call `setLoad`, `setPrimitives`, `setParams` and `Renderer::setView` between submissions. They can
   write uniforms immediately. While paused, call `encodeControls` and `encodeShow` to display edits.
 - Use one thread for the device. Process events and call `solver.update()` for asynchronous results.
   The browser processes WebGPU events automatically.
 - Each axis must be divisible by four. Grids with several factors of two give the elasticity cycle
-  a small coarsest level. At 512×256×256 the demo uses about 1.5–1.7 GiB of solver buffers.
+  a small coarsest level. At 512×256×256 the demo uses about 1.1–1.2 GiB of solver buffers.
   Textures, presentation and the driver require additional memory. Request the adapter's
   `maxBufferSize` and `maxStorageBufferBindingSize` limits for large grids.
 - `nu`, `e0` and `f16Krylov` are fixed at construction. Other parameters can change between updates.
@@ -233,8 +244,9 @@ cpp/build/native/apps/headless/topopt_record --n 256 --size 1920x1080 --timing-r
 ```
 
 The recorder, window and page share `apps/common/schedule.h`. The automatic scheduler starts
-each scene with three updates. It shows each new load or geometry edit after one update.
-Between edits it runs one to three updates per frame, using the solver and renderer's combined
+each scene with three updates. It runs one update per frame while a control is held,
+including pauses between mouse events. Otherwise it runs one to three updates per frame,
+using the solver and renderer's combined
 GPU time to work toward an 11 ms budget.
 Set `--k K` to fix the number of updates or `--budget MS` to change the budget. The native window
 waits once for the setup preview when a scene becomes ready. There is no such wait during drags.
@@ -282,11 +294,10 @@ All WGSL lives in `shaders/` and is embedded by `cmake/embed_wgsl.cmake`. `src/w
 that specializes the files at run time: `#include "dir/file.wgsl"` (optionally with one `NAME=text` argument),
 `#if / #elif / #else / #endif` over flags (`==`, `!=`, `!`, `&&`, `||`), and `${NAME}` substitution.
 
-The renderer kernels live in `shaders/render/`. In `shaders/solver/`, `resrest` computes and
-restricts the residual, `bjac` smooths a correction and `energy` records the element stresses.
-`gradbx`, `transfer` and `sri` form the design cycle. `downphi`, `upphi` and `basis` change the
-active resolution. Each family shares definitions from `inc/`. `Solver::shaderSources()`
-returns the expanded code for the pipelines created so far.
+The renderer kernels live in `shaders/render/`. In `shaders/solver/`, `resrest` restricts both defects,
+`sum` finishes the reductions, `bjac` returns the coupled correction and `relax` smooths
+the design. `downphi`, `upphi` and `basis` change the active resolution. The common definitions live
+in `inc/`. `Solver::shaderSources()` returns the expanded code for the pipelines created so far.
 
 ## Tests
 
@@ -300,7 +311,7 @@ cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest   
 ```
 
 `check.sh` first runs `tests/hierarchy.py`. These numerical checks cover fine-detail preservation,
-moving constraints and partially filled deck cells, region precedence, load interpolation, energy,
+uniform compression, restart, moving constraints, fractional deck coverage, load interpolation, energy,
 displacement snapshots and sparse versus dense equilibrium after edits. It then compares the
 scripted solver cases and two recordings at 320×180 with `tests/golden/`. The recordings use the
 demo options with `--k 2` and a dense fine-only configuration with `--k 1`.

@@ -6,12 +6,10 @@ struct Prim {
 
 struct RegionU {
   nex: u32, ney: u32, nez: u32, count: u32,
-  h: f32, initOnly: u32, other: vec2u,
-  aabbMin: vec4f,
-  aabbMax: vec4f,
+  h: f32, totalForce: f32, other: vec2u,
   prims: array<Prim, 64>,
 };
-@group(0) @binding(0) var<uniform> R: RegionU;
+@group(0) @binding(4) var<uniform> R: RegionU;
 
 // Index 64 is outside the primitive array, indicating no ribbon.
 struct Column { index: u32, d2: f32, top: f32, bottom: i32 }

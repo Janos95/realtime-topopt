@@ -1,7 +1,9 @@
+#include "solver/inc/work.wgsl"
+#include "solver/inc/state.wgsl"
 // One bit per 4³ brick. Consecutive x bricks share a word.
 struct BrickU {
   nex: u32, ney: u32, nez: u32, nnx: u32,
-  nny: u32, nnz: u32, stride: u32, plane: u32,
+  nny: u32, nnz: u32,
   tol: f32, critical: f32,
 }
 #if PATCH
@@ -10,30 +12,30 @@ struct BrickU {
 @group(0) @binding(0) var<uniform> P: BrickU;
 @group(0) @binding(1) var<storage, read> PHI: array<vec4f>;
 @group(0) @binding(2) var M: texture_storage_3d<r32uint, write>;
-@group(0) @binding(3) var<storage, read> V: array<f32>;
+@group(0) @binding(3) var<storage, read> V: array<Work>;
 @group(0) @binding(4) var<storage, read> LOW: array<vec4f>;
-@group(0) @binding(5) var<storage, read> S: array<f32>;
+@group(0) @binding(5) var<uniform> S: Scalars;
 
 fn displacement(b: vec3u) -> vec3f {
   let q = b * 4u;
-  let i = q.x + P.stride * (q.y + P.nny * q.z);
+  let i = q.x + P.nnx * (q.y + P.nny * q.z);
   let c = b * 2u;
   let j = c.x + (P.nex / 2u + 1u) * (c.y + (P.ney / 2u + 1u) * c.z);
-  return vec3f(V[i], V[i + P.plane], V[i + 2u * P.plane]) + LOW[j].xyz;
+  return expand(V[i]) + LOW[j].xyz;
 }
 
 // Sample the symmetric strain at brick scale. Highly strained void
 // carries load across gaps even when its phase is below the cutoff.
 fn strained(b: vec3u) -> bool {
   let d = displacement(b);
-  let x = displacement(b + vec3u(1,0,0)) - d;
-  let y = displacement(b + vec3u(0,1,0)) - d;
-  let z = displacement(b + vec3u(0,0,1)) - d;
+  let x = displacement(b + vec3u(1, 0, 0)) - d;
+  let y = displacement(b + vec3u(0, 1, 0)) - d;
+  let z = displacement(b + vec3u(0, 0, 1)) - d;
   let a = vec3f(x.x, y.y, z.z);
   let h = vec3f(x.y + y.x, x.z + z.x, y.z + z.y);
   let div = x.x + y.y + z.z;
-  let e = 16.0 * (${K_LAM16} * div * div + ${K_2MU16} * dot(a,a) + ${K_MU16} * dot(h,h));
-  return e * S[167] * S[167] > P.critical;
+  let e = 16.0 * (${K_LAM} * div * div + 2.0 * ${K_MU} * dot(a, a) + ${K_MU} * dot(h, h));
+  return e * S.scale * S.scale > P.critical;
 }
 
 var<workgroup> bits: atomic<u32>;

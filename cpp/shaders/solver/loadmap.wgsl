@@ -38,6 +38,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
   }
   if (lidx == 0u) {
-    PART[wid.y * nwg.x + wid.x] = vec4f(sh[0], 0.0, 0.0, 0.0);
+    let i = wid.y * nwg.x + wid.x;
+    PART[i] = vec4f(sh[0], select(0.0, R.totalForce, i == 0u), 0.0, 0.0);
   }
 }

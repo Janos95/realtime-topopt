@@ -2,10 +2,10 @@
 //
 // Model (Penzler, Rumpf, Wirth): a phase field phi per cell with stiffness emin + (e0 - emin) * max(phi, 0)^2,
 // volume cost volPenalty * mean(phi^2), a Modica-Mortola perimeter term (weight gamma, interface parameter eps in
-// cells) and no bounds on phi. An optional solid pad (phi = 1) under the load patch.
+// cells) and a nonnegative phase with no upper bound. Optional solid pad under the load patch.
 // One geometric hierarchy holds displacement and design. Each update
-// relaxes the elastic state with a matrix-free Q1 V-cycle and uses
-// complementary energy to smooth the design on two adjacent grids.
+// transfers the defects in both equations in one matrix-free Q1 cycle.
+// A local complementary-energy step smooths the resulting design.
 //
 // The solver has no window and no event loop. It records an update into the host's command encoder:
 //   topopt::Solver s(device, {256, 128, 128}, {.gamma = 0.35});
@@ -48,13 +48,14 @@ struct SolverParams {
   double nu = 0.3;                 // Poisson ratio
   double emin = 1e-4, e0 = 1;      // stiffness of void and of solid
   double phi0 = 0.5;               // uniform start value
-  // Fine-grid design relaxation. Zero scale freezes the design for
-  // state-only solves. The coarse direction has a soft per-cell limit.
+  // Coarse design correction in each coupled cycle. Zero scale freezes
+  // the design entirely. sdsTau sets a soft limit on the phase increment.
   double scaleMax = 0.7;
   double mmMove = 1;
   double sdsTau = 0.15;
-  // Store the three components of a correction as scaled half floats.
-  // This option only affects temporary vectors. The state stays f32.
+  // Compact nodal vectors, including the persistent local displacement.
+  // Three signed 18-bit components share an exponent. Kept the legacy
+  // option name for callers. Disable for three f32 values per vector.
   bool f16Krylov = true;
 
   // Sparse relaxation on 4^3-cell bricks covering material, the
@@ -62,7 +63,7 @@ struct SolverParams {
   bool sparse = false;
   int sparseRings = 1;  // halo in bricks, clamped to 1..31
   double sparsePhiTol = 0.002;
-  int stateEvery = 1;  // design relaxations per state cycle on the fine grid
+  int stateEvery = 1;  // local design relaxations per coupled cycle on the fine grid
 
   // Run a prefix of the updates on successively coarser meshes. A
   // control edit resets the age of the active mesh. Zero disables it.
@@ -91,6 +92,8 @@ struct Primitive {
   // width. On slabs at least two cells thick the upper face has fractional
   // coverage, and the load is shared between neighbouring node layers.
   static constexpr uint32_t kSpan = 2;
+
+  bool operator==(const Primitive&) const = default;
 };
 struct RegionOptions {
   bool ribbonLoad = true;  // the load is a total downward force spread over the top nodes of the loaded ribbons
@@ -153,8 +156,8 @@ class Solver {
   // Depth of the next update, and grid of the most recent update.
   bool onCoarseGrid() const;
   Grid activeGrid() const;
-  // Apply pending edits on the current grid (passes named "ctrl").
-  // encodeStep does this automatically after any change of grid.
+  // Apply pending edits and any grid change without advancing the iteration.
+  // Use while paused. encodeStep already includes this work.
   void encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
   // With deferShow, call after the frame's updates and before reading phi().
   // Applies outstanding design corrections to finer grids (passes named "correct").
@@ -172,9 +175,9 @@ class Solver {
 
   // ---- for tests and tools
   double referenceCompliance() const;      // set by init
-  const wgpu::Buffer& scalarSlots() const; // 4096 f32: dot products, objective pieces, f16 scales
-  // Submits a snapshot into temporary storage. Read it after submitting
-  // the last update and before encoding another one (padded SoA f32).
+  const wgpu::Buffer& scalarSlots() const; // 4096 f32, see shaders/solver/inc/state.wgsl
+  // Submits an f32 snapshot of the fine displacement. This allocates
+  // a buffer on first use, with three planes and rows padded to 16 floats.
   const wgpu::Buffer& displacement() const;
   uint64_t displacementFloats() const;
   int levels() const;

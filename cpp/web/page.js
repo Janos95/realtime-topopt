@@ -120,7 +120,7 @@ function loop(t) {
     drawGizmo();
     overlayDirty = false;
   }
-  if (!failed) M._tp_frame(t);
+  if (!failed) M._tp_frame(t, drag?.handle != null);
 }
 
 function readStatus() {

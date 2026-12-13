@@ -2,11 +2,10 @@
 // updates. Each level keeps its state and its design. Corrections are
 // expressed relative to a restriction, so revisiting a level preserves detail.
 //
-// The elasticity cycle restricts the residual of the current displacement
-// and uses Chebyshev block Jacobi all the way to the smallest grid.
-// The ascending sweep estimates the energy of its correction. The design
-// cycle restricts a weighted complementary-energy gradient and smooths the
-// prolongated correction with a local Newton step.
+// A full approximation scheme (FAS) cycle solves the coupled equilibrium
+// and design equations. Descent transfers both defects. On ascent the
+// old and corrected displacement give a secant of compliance, which
+// updates the same material increment. See the mixed work in bjac.wgsl.
 #include "topopt/solver.h"
 
 #include "gpu_util.h"
@@ -15,9 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -26,22 +26,16 @@ namespace topopt {
 
 namespace {
 
-using jsnum::pow2Floor;
 using jsnum::toPrecision;
 
 // Shared with the solver kernels and diagnostic tools.
-constexpr uint32_t SL_RZ = 0, SL_FF = 127, SL_STATS = 128, SL_LOAD = 162;
-constexpr uint32_t SL_INERTIA = 164, SL_MOTION = 166, SL_SCALE = 167, SL_NSLOTS = 4096;
-constexpr int CHEB_DEGC = 2;
+constexpr uint32_t SL_FF = 127;
+constexpr uint32_t SL_INERTIA = 164, SL_SCALE = 167, SL_NSLOTS = 4096;
 const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
 
-struct Word {
-  enum Type { U, F } type;
-  double value;
-};
-Word U(double v) { return {Word::U, v}; }
-Word F(double v) { return {Word::F, v}; }
+using Word = uint32_t;
 using Words = std::vector<Word>;
+Word F(double x) { return std::bit_cast<Word>(float(x)); }
 using Binds = std::vector<std::pair<uint32_t, gpu::Res>>;
 
 struct Op {
@@ -57,14 +51,14 @@ struct Phase { const char* name; const Ops& ops; };
 
 struct Level {
   uint32_t l = 0, nex = 0, ney = 0, nez = 0, nnx = 0, nny = 0, nnz = 0;
-  uint64_t nn = 0, neP = 0;  // nodes and pairs of elements in z
-  uint32_t stride = 0;  // x-stride of the padded nodal planes (multiple of 16)
-  uint64_t nPlane = 0, nVec = 0;
+  uint64_t nn = 0;
   uint32_t maskStride = 0;
   uint64_t maskWords = 0;
-  uint32_t bz = 4, bzC = 4;  // z-depth of the kernels' tiles on this level / of the restriction to the next
-  double eScale = 1;
-  wgpu::Buffer MASK, E, b, xA, xB;
+  // At each non-root node, displacement and phase,
+  // each paired with its defect. See the component planes in inc/grid.
+  wgpu::Buffer MASK, system;
+  wgpu::Buffer correction, scratch;  // only the leaf needs a second vector
+  wgpu::TextureView delta;
 };
 
 struct Box {
@@ -81,18 +75,23 @@ double blockRadius(double nu) {
   return std::max(18 * (1 + nu) / (11 - 12 * nu), 36 * (1 - 2 * nu) / (13 - 24 * nu));
 }
 
-// The initial solve and live statistics use the same prefix of the
-// scalar buffer. A restart can discard a pending map. Its callback
+// Slots 127..134 in inc/state.wgsl. Only these eight scalars cross
+// back to the CPU during normal operation.
+struct Totals {
+  float ff, fu, ru, rr, volume, perimeter, mass, phase;
+};
+
+// The initial solve and live statistics share one staging buffer. A restart can discard a pending map. Its callback
 // holds no references into the solver.
 struct Readback {
-  static constexpr uint64_t bytes = (SL_STATS + 7) * sizeof(float);
+  static constexpr uint64_t bytes = sizeof(Totals);
   wgpu::Buffer rb;
   std::shared_ptr<std::atomic<int>> result;
 
   void request(const wgpu::Device& device, const wgpu::Buffer& src) {
     if (!rb) rb = gpu::buffer(device, bytes, wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, "topopt.readback");
     auto enc = device.CreateCommandEncoder();
-    enc.CopyBufferToBuffer(src, 0, rb, 0, bytes);
+    enc.CopyBufferToBuffer(src, SL_FF * 4, rb, 0, bytes);
     auto cb = enc.Finish();
     device.GetQueue().Submit(1, &cb);
     result = std::make_shared<std::atomic<int>>(0);
@@ -100,13 +99,13 @@ struct Readback {
                 [done = result](wgpu::MapAsyncStatus status, wgpu::StringView) { *done = status == wgpu::MapAsyncStatus::Success ? 1 : -1; });
   }
 
-  bool take(std::vector<float>& out) {
+  bool take(Totals& out) {
     if (!result || !result->load()) return false;
     if (result->load() < 0) throw std::runtime_error("topopt::Solver: scalar readback failed");
     result.reset();
-    const auto* p = static_cast<const float*>(rb.GetConstMappedRange(0, bytes));
+    const void* p = rb.GetConstMappedRange(0, bytes);
     if (!p) throw std::runtime_error("topopt::Solver: missing map");
-    out.assign(p, p + bytes / sizeof(float));
+    std::memcpy(&out, p, bytes);
     rb.Unmap();
     return true;
   }
@@ -124,9 +123,8 @@ struct Kernels {
   std::function<const wgpu::PassTimestampWrites*(size_t)> timestamp;
 };
 
-// Each nonlinear level sees a suffix of the same elastic hierarchy.
-// State and geometry live on their own level. Only one level relaxes at
-// a time, so all levels share the residual, element energies and scratch buffers.
+// A cycle can start at any of these levels. Fields hold the persistent
+// iterate and controls. The suffix of levels and the workspace are shared.
 struct Field {
   Kernels& kernels;
   explicit Field(Kernels& k) : kernels(k) {}
@@ -137,27 +135,23 @@ struct Field {
   SolverParams o;
   uint64_t N = 0;
   std::span<Level> levels;
-  double aeScale = 1, radius = 1;
+  double radius = 1;
 
   uint64_t allocated = 0;
-  // V is the local displacement. In sparse mode the smooth component
+  // V is the local displacement. The smooth component
   // lives in low and is prolonged on demand, even in untouched regions.
-  wgpu::Buffer V, low, phi, phiR, phiBase, E, S;
-  wgpu::Buffer r, AE, dX, part;  // shared between levels
-  wgpu::TextureView correction;
+  wgpu::Buffer V, low, phi, anchor, phiBase, S;
+  wgpu::Buffer lag, r, snapshotV;
   wgpu::Sampler interp;
-  wgpu::Buffer loadU, padU, padSave, regUInit, downPadU;
+  wgpu::Buffer loadU, padU, padSave, downPadU;
   uint64_t padSaveCap = 0;
-  bool buffered = false;
 
   // scene, load, pad
   Load load;
-  // The same bounds delimit the load texture for a ribbon.
   struct Patch {
     float x0, y0, z0, fy, x1, y1, z1, pad = 0;
     bool operator==(const Patch&) const = default;
   };
-  bool patchCurrent = false;
   std::optional<Patch> patch;
   std::optional<Box> padBox, padPrev;
   bool controlsPending = false;
@@ -170,13 +164,11 @@ struct Field {
   std::vector<Primitive> lastPrims;
   double lastTotalF = 1;
 
-  wgpu::TextureView tNode, tElem, tCoarse, tDesign;
   wgpu::TextureView occupiedBricks, activeBricks;
 
   // pipelines, ops, programs
-  std::unordered_map<std::string, wgpu::ComputePipeline> variants;  // by level and flags for the current parameters
-  std::unordered_map<std::string, Op> ops;
-  struct Program { Ops state, design, activity; };
+  std::map<std::vector<uint64_t>, Op> ops;
+  struct Program { Ops state, activity, fine; };
   std::optional<Program> passes;
 
   // run state
@@ -193,116 +185,69 @@ struct Field {
   void writeFloats(const wgpu::Buffer& b, uint64_t slot, std::initializer_list<float> v) { queue.WriteBuffer(b, slot * 4, v.begin(), v.size() * 4); }
 
   bool useLoadPad() const { return o.loadPad > 0; }
-  double gScale() const {
-    const double nun = o.volPenalty / double(N);
-    const double gamn = o.gamma / (SIGMA * g.ny * g.ny);
-    return pow2Floor(16.0 / std::max({2.0 * nun, gamn, 1e-20}));
-  }
-  double dScale() const { return pow2Floor(256.0 / std::max(o.sdsTau, 1e-6)); }
-
-  // numeric template parameters of a kernel that runs on level l (see cpp/shaders/solver/*.wgsl)
-  wgsl::Defines defines(uint32_t l) const {
+  wgsl::Defines defines() const {
     wgsl::Defines d;
-    d.set("PACK_WORK", b01(o.f16Krylov));
-    auto level = [&](const Level& lv, const std::string& sfx) {
-      d.set("BZ" + sfx + "_U", std::to_string(lv.bz) + "u").set("BZ" + sfx, std::to_string(lv.bz));
-      d.set("BZC" + sfx + "_U", std::to_string(lv.bzC) + "u").set("BZC" + sfx, std::to_string(lv.bzC));
-      const double scale = double(1u << levels.front().l);
-      d.set("E_INV_SCALE" + sfx, toPrecision(1 / (lv.eScale * scale))).set("E_SCALE" + sfx, toPrecision(lv.eScale * scale));
-    };
-    level(levels[l], "");
-    if (l + 1 < levels.size()) level(levels[l + 1], "_COARSE");
-    if (l > 0) level(levels[l - 1], "_FINE");
-    const uint32_t bzd = std::min(levels[0].bz, 16u);
-    d.set("BZ_DESIGN_U", std::to_string(bzd) + "u").set("BZ_DESIGN", std::to_string(bzd));
-    d.set("AE_SCALE", toPrecision(aeScale)).set("AE_INV_SCALE", toPrecision(1 / aeScale));
-    d.set("G_SCALE", toPrecision(gScale())).set("G_INV_SCALE", toPrecision(1 / gScale()));
-    d.set("D_SCALE", toPrecision(dScale())).set("D_INV_SCALE", toPrecision(1 / dScale()));
+    d.set("PACK_WORK", o.f16Krylov);
+    d.set("SHIFT_N", (g.nx << levels.front().l) + 2);
+    d.setFloat("ADD_OMEGA", .8 / radius);
     // elasticity constants of the modal element matrix
     const double nu = o.nu, lam = nu / ((1 + nu) * (1 - 2 * nu)), mu = 1 / (2 * (1 + nu));
-    d.set("K_LAM16", toPrecision(lam / 16)).set("K_2MU16", toPrecision((2 * mu) / 16)).set("K_MU16", toPrecision(mu / 16));
-    d.set("K_B1", toPrecision((lam + 3 * mu) / 48)).set("K_B2", toPrecision(lam / 48)).set("K_S2", toPrecision(mu / 48));
-    d.set("K_XYZ", toPrecision((lam + 4 * mu) / 144)).set("D0_BLK", toPrecision((lam + 4 * mu) / 9)).set("C0_BLK", toPrecision((lam + mu) / 12));
+    d.set("K_LAM", toPrecision(lam / 16)).set("K_MU", toPrecision(mu / 16));
+    d.set("D0_BLK", toPrecision((lam + 4 * mu) / 9)).set("C0_BLK", toPrecision((lam + mu) / 12));
     return d;
   }
 
-  wgpu::ComputePipeline pipe(const std::string& family, uint32_t level, Flags flags = {}) {
-    std::sort(flags.begin(), flags.end(), [](const auto& a, const auto& b) { return std::strcmp(a.first, b.first) < 0; });
-    std::string variant = family;
-    for (const auto& [k, v] : flags) variant += std::string(" ") + k + "=" + v;
-    // Controls change every frame during a drag. Don't expand WGSL to look up an existing pipeline.
-    const std::string key = variant + '@' + std::to_string(level);
-    if (auto it = variants.find(key); it != variants.end()) return it->second;
-    wgsl::Defines d = defines(level);
-    for (const auto& [k, v] : flags) d.set(k, v);
-    const std::string code = wgsl::source("solver/" + family + ".wgsl", d);
-    auto& p = kernels.pipes[code];
-    if (!p) {
-      p = gpu::computePipeline(device, code, family.c_str());
-      kernels.sources.push_back({variant, code});
-    }
-    return variants.emplace(key, p).first->second;
+  // Grid sizes and changeable parameters are uniforms. All levels
+  // share the pipelines, including during a change of depth.
+  static std::string label(const std::string& family, const Flags& flags) {
+    std::string key = family;
+    for (const auto& [k, v] : flags) key += std::string(" ") + k + "=" + v;
+    return key;
   }
 
-  static uintptr_t idOf(const gpu::Res& r) {
-    return reinterpret_cast<uintptr_t>(r.e.buffer ? static_cast<void*>(r.e.buffer.Get()) : static_cast<void*>(r.e.textureView.Get()));
-  }
-  // An op: a kernel with a uniform block at binding 0, resources at the given bindings and a dispatch size.
-  // The uniform block is either built from `words` (owned by the op) or a buffer of the solver (`ownUniform`).
-  Op opOf(const wgpu::ComputePipeline& pipeline, const Words& words, const wgpu::Buffer& ownUniform, const Binds& binds, uint32_t gx, uint32_t gy,
-          uint32_t gz, const Binds& extra = {}) {
-    std::string key = std::to_string(reinterpret_cast<uintptr_t>(pipeline.Get())) + '|';
-    for (const auto& [k, b] : binds) key += std::to_string(k) + ':' + std::to_string(idOf(b)) + ',';
-    key += '|';
-    for (const auto& [k, b] : extra) key += std::to_string(k) + ':' + std::to_string(idOf(b)) + ',';
-    key += '|';
-    std::vector<uint32_t> data((words.size() + 3) / 4 * 4, 0u);
-    for (size_t i = 0; i < words.size(); i++) {
-      const Word& w = words[i];
-      if (w.type == Word::F) { const float fv = float(w.value); std::memcpy(&data[i], &fv, 4); }
-      else data[i] = uint32_t(w.value);
-      key += std::to_string(data[i]) + ',';
+  wgpu::ComputePipeline pipe(const std::string& family, const Flags& flags = {}) {
+    auto key = label(family, flags);
+    auto& pipeline = kernels.pipes[key];
+    if (!pipeline) {
+      auto d = defines();
+      for (const auto& [k, v] : flags) d.set(k, v);
+      auto source = wgsl::source("solver/" + family + ".wgsl", d);
+      pipeline = gpu::computePipeline(device, source, family.c_str());
+      kernels.sources.push_back({key, std::move(source)});
     }
-    if (ownUniform) key += 'U' + std::to_string(reinterpret_cast<uintptr_t>(ownUniform.Get()));
-    key += '|' + std::to_string(gx) + ',' + std::to_string(gy) + ',' + std::to_string(gz);
-    auto it = ops.find(key);
-    if (it != ops.end()) return it->second;
-    wgpu::Buffer ub = ownUniform;
-    if (!ub) {
-      ub = uniform(data.size() * 4);
-      queue.WriteBuffer(ub, 0, data.data(), data.size() * 4);
-    }
-    std::vector<std::pair<uint32_t, gpu::Res>> entries;
-    entries.emplace_back(0, gpu::Res(ub));
-    for (const auto& e : binds) entries.push_back(e);
-    for (const auto& e : extra) entries.push_back(e);
-    Op o2;
-    o2.pipeline = pipeline;
-    o2.bindGroup = gpu::bindGroupAt(device, pipeline, std::move(entries));
-    o2.wx = gx; o2.wy = gy; o2.wz = gz;
-    ops.emplace(std::move(key), o2);
-    return o2;
+    return pipeline;
   }
-  Op op3D(const std::string& family, uint32_t level, const Flags& flags, const Words& words, const Binds& binds, uint32_t gx, uint32_t gy, uint32_t gz,
-          const Binds& extra = {}) {
-    Op op = opOf(pipe(family, level, flags), words, nullptr, binds, gx, gy, gz, extra);
-    op.name = family;
-    for (const auto& [k, v] : flags) op.name += std::string(" ") + k + "=" + v;
-    op.name += " @L" + std::to_string(level);
-    op.bytes = 0;
-    for (const Binds* bs : {&binds, &extra}) for (const auto& [k, res] : *bs) if (res.e.buffer) op.bytes += res.e.buffer.GetSize();
+
+  // Cache complete dispatches. Moving controls changes buffer contents
+  // but usually leaves every binding and the dispatch dimensions intact.
+  Op op3D(const std::string& family, uint32_t level, const Flags& flags, Words words, Binds binds,
+          uint32_t gx, uint32_t gy, uint32_t gz) {
+    auto pipeline = pipe(family, flags);
+    auto id = [](const auto& h) { return reinterpret_cast<uintptr_t>(h.Get()); };
+    std::vector<uint64_t> key{id(pipeline), gx, gy, gz, words.size()};
+    key.insert(key.end(), words.begin(), words.end());
+    uint64_t bytes = 0;
+    for (const auto& [i, b] : binds) {
+      const auto& e = b.e;
+      key.insert(key.end(), {i, id(e.buffer), id(e.textureView), id(e.sampler), e.offset, e.size});
+      if (e.buffer) bytes += e.size == WGPU_WHOLE_SIZE ? e.buffer.GetSize() : e.size;
+    }
+    auto& op = ops[std::move(key)];
+    if (op.pipeline) return op;
+    if (!words.empty()) {
+      words.resize(4 * ceilDiv(words.size(), 4));
+      auto uniformData = uniform(words.size() * 4);
+      queue.WriteBuffer(uniformData, 0, words.data(), words.size() * 4);
+      binds.emplace_back(0, uniformData);
+    }
+    op = {pipeline, gpu::bindGroupAt(device, pipeline, std::move(binds)), gx, gy, gz,
+          label(family, flags) + " @L" + std::to_string(level), bytes};
     return op;
-  }
-  // op over `threads` invocations in 1D workgroups of 256, folded into two dispatch dimensions
-  Op opThreads(const std::string& family, uint32_t level, const Flags& flags, const Words& words, const Binds& binds, uint64_t threads,
-               const Binds& extra = {}) {
-    const uint64_t nwg = std::max<uint64_t>(1, (threads + 255) / 256);
-    const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
-    return op3D(family, level, flags, words, binds, wx, wy, 1, extra);
   }
 
   void encode(const wgpu::CommandEncoder& enc, std::initializer_list<Phase> phases, const PassTimestamps& ts = nullptr) const {
     for (const Phase& ph : phases) {
+      if (ph.ops.empty()) continue;
       wgpu::ComputePassDescriptor d;
       d.label = ph.name;
       if (ts) d.timestampWrites = ts(ph.name);
@@ -325,54 +270,51 @@ struct Field {
     }
   }
   // ---------------------------------------------------------------- setup
+  uint64_t vectorBytes(const Level& lv) const { return lv.nn * (o.f16Krylov ? 8 : 12); }
   void workspace() {
     constexpr uint64_t Fb = sizeof(float);
     Level& lv0 = levels[0];
     const size_t L = levels.size() - 1;
-    r = buf(lv0.nVec * Fb);
-    E = buf(lv0.neP * Fb);
+    r = buf(vectorBytes(lv0));
+
     radius = blockRadius(o.nu);
     for (size_t l = 0; l <= L; l++) {
       Level& lv = levels[l];
       lv.MASK = buf(lv.maskWords * 4);
-      if (l == 0) {
-        lv.E = E;
-      } else {
-        lv.E = buf(lv.neP * Fb);
-        const uint64_t vWords = lv.nn * (o.f16Krylov ? 2 : 3);
-        lv.b = buf(vWords * Fb);
-        lv.xA = buf(vWords * Fb);
-        lv.xB = buf(vWords * Fb);
+      if (l) {
+        lv.delta = volume(lv.nex, lv.ney, lv.nez, wgpu::TextureFormat::RGBA16Float);
+        lv.system = buf(lv.nn * 8 * Fb);
+        // The first correction lives in low. Its unused workspace
+        // holds one scalar per cell across changes of active grid.
+        lv.correction = buf(l == 1 ? lv.nn * Fb : vectorBytes(lv));
+        if (l == L) lv.scratch = buf(vectorBytes(lv));
       }
     }
-    AE = buf(lv0.neP * Fb);
-    dX = buf(lv0.neP * Fb / 2);
 
-    // All reductions share one vec4 per workgroup.
-    const uint64_t wgNode = uint64_t(ceilDiv(lv0.nnx, 15)) * ceilDiv(lv0.nny, 15) * ceilDiv(lv0.nnz, lv0.bz);
-    const uint64_t wgElem = uint64_t(ceilDiv(lv0.nex, 16)) * ceilDiv(lv0.ney, 16) * ceilDiv(lv0.nez, lv0.bz);
-    const uint64_t wgLoad = uint64_t(ceilDiv(lv0.nnx, 16)) * ceilDiv(lv0.nnz, 16);
-    part = buf(std::max<uint64_t>({wgNode, wgElem, wgLoad, 256}) * 16);
+    auto [x, y, z] = groups(0);
+    // Per-cell lagged stress and Laplacian, then two vec4 partial
+    // sums per group. Each root starts at a multiple of 64 cells.
+    lag = buf(uint64_t(lv0.nex) * lv0.ney * lv0.nez * 4 + uint64_t(x) * y * z * 32);
   }
   void allocate(const Field* fine) {
     const Level& lv = levels.front();
     g = {lv.nex, lv.ney, lv.nez};
     N = g.cells();
-    aeScale = pow2Floor(8.0 * std::sqrt(double(N)));
-    E = lv.E;
-    V = buf(lv.nVec * 4);
+    low = buf(levels[1].nn * 16);
+    V = buf(vectorBytes(lv));
     phi = buf(N * 4);
-    correction = volume(g.nx / 2, g.ny / 2, g.nz / 2, wgpu::TextureFormat::RGBA16Float);
     wgpu::SamplerDescriptor sd;
     sd.magFilter = sd.minFilter = wgpu::FilterMode::Linear;
     interp = device.CreateSampler(&sd);
-    phiR = buf(N * 4);
+    // While this field is the root, the parent's saved detail lives in
+    // lv.system and its restricted phase in lv.correction. Both buffers are
+    // idle in that cycle. Eight planes per child node cover all fine cells.
+    // A direct edit reuses the same scratch for the warped design.
+    anchor = levels[1].system;
     if (fine) {
-      phiBase = buf(N * 4);
+      phiBase = lv.correction;
       r = fine->r;
-      AE = fine->AE;
-      dX = fine->dX;
-      part = fine->part;
+      lag = fine->lag;
       radius = fine->radius;
     }
     loadU = uniform(sizeof(Patch));
@@ -412,8 +354,7 @@ struct Field {
     }
   }
 
-  bool setLoad(const Load& ld) {
-    if (useRibbonLoad) { useRibbonLoad = false; passes.reset(); }
+  bool updatePatch(const Load& ld) {
     load = ld;
     // The node weights on each axis sum to length + one. A point
     // force is the limiting case, with linear weights in all three axes.
@@ -430,24 +371,17 @@ struct Field {
     if (useLoadPad() && !o.surfacePad) y = jsnum::round(y);
     const float fy = float(-ld.F / ((x1 - x0 + 1) * (z1 - z0 + 1)));
     const Patch next{x0, float(y), z0, fy, x1, float(y), z1};
-    if (patchCurrent && patch == next) return false;
-    patchCurrent = true;
+    if (patch == next) return false;
     queue.WriteBuffer(loadU, 0, &next, sizeof next);
     patch = next;
-    local = 0;  // even a bare patch edit needs a fresh residual and active set
-    updateLoadPad();
-    if (initialized && (useLoadPad() || o.followLoad)) controlsPending = true;
+    if (useLoadPad()) updateLoadPad();
+    else padBox.reset();
+    controlsPending = initialized;  // a bare force edit also invalidates the local model
     return true;
   }
 
   void updateLoadPad() {
-    const int64_t pad = std::max(0, o.loadPad);
-    if (!pad || !patch) {
-      padBox.reset();
-      const Box empty{1, 0, 0, 0, 0, 0, 0, 0};
-      queue.WriteBuffer(padU, 0, &empty, sizeof empty);
-      return;
-    }
+    const int64_t pad = o.loadPad;
     const int64_t nelx = g.nx, nely = g.ny, nelz = g.nz, iy = int64_t(patch->y0);
     const int64_t x0 = std::min(int64_t(patch->x0), nelx - 1);
     const int64_t x1 = std::clamp(int64_t(patch->x1) - 1, x0, nelx - 1);
@@ -484,7 +418,7 @@ struct Field {
     const uint64_t nwg = (padSaveCap + 255) / 256;
     const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
     auto op = [&](const char* mode, const wgpu::Buffer& saved, const wgpu::Buffer& box) {
-      return op3D("padmove", 0, {{"MODE", mode}, {"MASK", "1"}}, dpWords(), {{1, phi}, {2, saved}}, wx, wy, 1, {{8, box}});
+      return op3D("padmove", 0, {{"MODE", mode}, {"MASK", "1"}}, params(0), {{1, phi}, {2, saved}, {8, box}}, wx, wy, 1);
     };
     if (padPrev) beforeWarp.push_back(op("restore", before, downPadU));
     if (next) out.push_back(op("save", padSave, padU));
@@ -496,7 +430,7 @@ struct Field {
     if (!regMask) {
       regMask = buf(4ull * g.nx * g.nz * ceilDiv(g.ny, 32));
       phiSave = buf(N * 4);
-      regU = uniform(64 + Solver::kMaxPrimitives * 48);
+      regU = uniform(32 + Solver::kMaxPrimitives * 48);
     }
     if (needRibbonLoad && !loadTexView) {
       wgpu::TextureDescriptor td;
@@ -508,24 +442,17 @@ struct Field {
     }
   }
 
-  // the primitives with their bounding boxes (the kernel culls with them), and for a ribbon load the node range of
-  // the loaded ribbons
-  void writeRegionUniforms(bool initOnly) { writeRegionUniforms(initOnly, regU); }
-  void writeRegionUniforms(uint32_t initOnly, const wgpu::Buffer& target) {
+  // Pack the primitives and a 64-bit mask of the non-ribbon entries.
+  void writeRegionUniforms() {
     const std::vector<Primitive>& prims = lastPrims;
-    const bool ribbonLoad = useRibbonLoad;
     const double h = 1.0 / g.ny;
-    const size_t count = std::min(prims.size(), Solver::kMaxPrimitives);
-    std::vector<uint32_t> u(16 + Solver::kMaxPrimitives * 12, 0u);
-    auto putF = [&](size_t word, double v) { const float fv = float(v); std::memcpy(&u[word], &fv, 4); };
-    double gMin[3] = {1e9, 1e9, 1e9}, gMax[3] = {-1e9, -1e9, -1e9};
+    const size_t count = prims.size();
+    std::array<Word, 8 + Solver::kMaxPrimitives * 12> u{};
+    auto putF = [&](size_t word, double v) { u[word] = F(v); };
     const Level& lv0 = levels[0];
-    double lix0 = lv0.nnx, lix1 = 0, liy0 = lv0.nny, liy1 = 0, liz0 = lv0.nnz, liz1 = 0;
-    bool hasLoaded = false;
-    auto cl = [](double v, double n) { return std::min(n - 1, std::max(0.0, v)); };
     for (size_t k = 0; k < count; k++) {
       const Primitive& pr = prims[k];
-      const size_t off = 16 + k * 12;
+      const size_t off = 8 + k * 12;
       const auto& a = pr.a;
       const auto& b = pr.kind == Primitive::Kind::Sphere ? pr.a : pr.b;
       const bool ribbon = pr.kind == Primitive::Kind::Ribbon;
@@ -541,64 +468,24 @@ struct Field {
       const double hrFracU = ribbon && width > 0 ? std::min(65535.0, std::max(1.0, jsnum::round(width * 1000))) : 0;
       const uint32_t extra = hrCells > 0 ? ((uint32_t(hrFracU) << 16) | uint32_t(hrCells)) : 0;
       u[off + 8] = uint32_t(pr.kind); u[off + 9] = uint32_t(pr.role); u[off + 10] = pr.flags; u[off + 11] = extra;
-      double x0, y0, z0, x1, y1, z1;
-      if (pr.kind == Primitive::Kind::Box) {
-        x0 = std::min(a[0], b[0]); y0 = std::min(a[1], b[1]); z0 = std::min(a[2], b[2]);
-        x1 = std::max(a[0], b[0]); y1 = std::max(a[1], b[1]); z1 = std::max(a[2], b[2]);
-      } else if (ribbon) {
-        const double hrMul = hrCells > 0 && hrFracU > 0 ? std::max(1.0, hrFracU * 0.001) : 1;
-        const double pad = r * hrMul + h;
-        x0 = std::min(a[0], b[0]) - pad; x1 = std::max(a[0], b[0]) + pad;
-        z0 = std::min(a[2], b[2]) - pad; z1 = std::max(a[2], b[2]) + pad;
-        y0 = std::min(a[1], b[1]) - t - 2 * h; y1 = std::max(a[1], b[1]) + (hrCells + 2) * h;
-        if (ribbonLoad && (pr.flags & Primitive::kLoaded)) {
-          hasLoaded = true;
-          const double thickC = std::max(1.0, jsnum::round(t / h));
-          lix0 = std::min(lix0, cl(std::floor(x0 / h) - 1, lv0.nnx));
-          lix1 = std::max(lix1, cl(std::ceil(x1 / h) + 1, lv0.nnx));
-          liy0 = std::min(liy0, cl(std::floor(std::min(a[1], b[1]) / h) - 2, lv0.nny));
-          liy1 = std::max(liy1, cl(std::max(std::ceil(std::max(a[1], b[1]) / h) + 2, thickC + 1), lv0.nny));
-          liz0 = std::min(liz0, cl(std::floor(z0 / h) - 1, lv0.nnz));
-          liz1 = std::max(liz1, cl(std::ceil(z1 / h) + 1, lv0.nnz));
-        }
-      } else if (pr.kind == Primitive::Kind::Capsule) {
-        x0 = std::min(a[0], b[0]) - r; x1 = std::max(a[0], b[0]) + r;
-        y0 = std::min(a[1], b[1]) - r; y1 = std::max(a[1], b[1]) + r;
-        z0 = std::min(a[2], b[2]) - r; z1 = std::max(a[2], b[2]) + r;
-      } else {
-        x0 = a[0] - r; x1 = a[0] + r; y0 = a[1] - r; y1 = a[1] + r; z0 = a[2] - r; z1 = a[2] + r;
-      }
-      gMin[0] = std::min(gMin[0], x0); gMin[1] = std::min(gMin[1], y0); gMin[2] = std::min(gMin[2], z0);
-      gMax[0] = std::max(gMax[0], x1); gMax[1] = std::max(gMax[1], y1); gMax[2] = std::max(gMax[2], z1);
     }
-    if (count == 0) { for (int i = 0; i < 3; i++) { gMin[i] = 1; gMax[i] = 0; } }
-    else { for (int i = 0; i < 3; i++) { gMin[i] -= 2 * h; gMax[i] += 2 * h; } }
     u[0] = g.nx; u[1] = g.ny; u[2] = g.nz; u[3] = uint32_t(count);
-    putF(4, h); u[5] = initOnly;
-    putF(8, gMin[0]); putF(9, gMin[1]); putF(10, gMin[2]); putF(11, lv0.nnz);
-    putF(12, gMax[0]); putF(13, gMax[1]); putF(14, gMax[2]); putF(15, lastTotalF);
-    queue.WriteBuffer(target, 0, u.data(), (16 + count * 12) * 4);
-    if (ribbonLoad) {
-      if (!hasLoaded) { lix0 = 1; lix1 = 0; liy0 = 1; liy1 = 0; liz0 = 1; liz1 = 0; }
-      const Patch bounds{float(lix0), float(liy0), float(liz0), 0.f, float(lix1), float(liy1), float(liz1)};
-      queue.WriteBuffer(loadU, 0, &bounds, sizeof bounds);
-    }
+    putF(4, h); putF(5, lastTotalF);
+    queue.WriteBuffer(regU, 0, u.data(), (8 + count * 12) * 4);
   }
-  // re-evaluates the region mask; restores the design where a region left, saves it where one arrived
-  Op opRegionUpdate() { return opRegionUpdate(regU); }
-  Op opRegionUpdate(const wgpu::Buffer& uniforms) {
-    Op op = opOf(pipe("regupd", 0), {}, uniforms, {{1, phi}, {2, phiSave}, {3, regMask}},
-                 ceilDiv(g.nx, 32), ceilDiv(g.ny, 32), ceilDiv(g.nz, 4));
-    op.name = "regupd @L0"; op.bytes = phi.GetSize() + phiSave.GetSize() + regMask.GetSize();
-    return op;
+  // During an edit, preserve the design under the old mask. After a
+  // warp or a grid change we already have the free design everywhere.
+  enum RegionPass : Word { Edit, Initialize, Impose };
+  Op opRegionUpdate(RegionPass mode) {
+    return op3D("regupd", 0, {}, {mode}, {{1, phi}, {2, phiSave}, {3, regMask}, {4, regU}},
+                ceilDiv(g.nx, 32), 1, ceilDiv(g.nz, 4));
   }
   // The continuous top elevation per loaded column and the force per unit weight.
   void ribbonLoad(Ops& out) {
     const Level& lv0 = levels[0];
     const uint32_t gx = ceilDiv(lv0.nnx, 16), gz = ceilDiv(lv0.nnz, 16);
-    out.push_back(opOf(pipe("loadmap", 0), {}, regU, {{1, lv0.MASK}, {2, loadTexView}, {3, part}}, gx, gz, 1));
-    out.back().name = "loadmap @L0";
-    out.push_back(sum(gx * gz, SL_LOAD, lastTotalF));
+    out.push_back(op3D("loadmap", 0, {}, {}, {{1, lv0.MASK}, {2, loadTexView}, {3, r}, {4, regU}}, gx, gz, 1));
+    out.push_back(op3D("sum", 0, {}, {gx * gz, 1}, {{1, r}, {2, S}}, 1, 1, 1));
   }
   void setPrimitives(std::span<const Primitive> prims, const RegionOptions& ro) {
     if (prims.size() > Solver::kMaxPrimitives) throw std::invalid_argument("topopt::Solver: too many primitives");
@@ -606,27 +493,21 @@ struct Field {
     if (!useRegions || useRibbonLoad != ro.ribbonLoad) passes.reset();
     useRegions = true;
     useRibbonLoad = ro.ribbonLoad;
-    if (useRibbonLoad) patchCurrent = false;
-    else if (!patchCurrent && patch) setLoad(load);
     lastPrims.assign(prims.begin(), prims.end());
     lastTotalF = ro.totalF;
-    writeRegionUniforms(false);
+    writeRegionUniforms();
     if (!initialized) return;  // init() evaluates the regions
-    controlsPending = true;  // recorded at the start of the next update (see encodeControls)
+    controlsPending = true;
   }
   void clearRegions() {
     if (!useRegions && !useRibbonLoad) return;
-    // An empty mask restores the previous free design. The ribbon
-    // shared the patch uniform, so restore the load too.
-    const bool ribbon = useRibbonLoad;
+    // An empty mask restores the previous free design.
     useRegions = useRibbonLoad = false;
     lastPrims.clear();
-    writeRegionUniforms(false);
-    if (ribbon && patch) setLoad(load);
+    writeRegionUniforms();
     controlsPending = initialized;
     passes.reset();
   }
-  Binds loadBinds() const { return useRibbonLoad ? Binds{{9, loadU}, {10, loadTexView}} : Binds{{9, loadU}}; }
 
   wgpu::TextureView volume(uint32_t x, uint32_t y, uint32_t z, wgpu::TextureFormat format = wgpu::TextureFormat::R32Uint) {
     wgpu::TextureDescriptor td;
@@ -645,7 +526,6 @@ struct Field {
     if (!activeBricks) {
       occupiedBricks = volume(wx, by, bz);
       activeBricks = volume(wx, by, bz);
-      ensureBasis();
     }
     // Compare strain over four cells to the curvature at zero phase.
     const double well = o.volPenalty / double(N) + o.gamma / (SIGMA * g.ny * g.ny * o.eps);
@@ -656,239 +536,144 @@ struct Field {
     if (!useRibbonLoad) b.emplace_back(9, loadU);
     Ops out;
     out.push_back(op3D("brickscan", 0, {{"PATCH", b01(!useRibbonLoad)}}, words, b, wx, by, bz));
-    out.push_back(op3D("brickdil", 0, {}, {U(std::clamp(o.sparseRings, 1, 31))}, {{1, occupiedBricks}, {2, activeBricks}},
+    out.push_back(op3D("brickdil", 0, {}, {uint32_t(std::clamp(o.sparseRings, 1, 31))}, {{1, occupiedBricks}, {2, activeBricks}},
                        ceilDiv(wx, 4), ceilDiv(by, 4), ceilDiv(bz, 4)));
-
-    // Each workgroup tests a single texel at its own coordinates.
-    // Restriction reads a preceding node and element energy the next one.
-    auto mark = [&](wgpu::TextureView& map, uint32_t xy, uint32_t z, bool nodes, uint32_t lo, uint32_t hi) {
-      const auto nx = ceilDiv(g.nx + nodes, xy), ny = ceilDiv(g.ny + nodes, xy), nz = ceilDiv(g.nz + nodes, z);
-      if (!map) map = volume(nx, ny, nz);
-      out.push_back(op3D("tileflag", 0, {}, {U(g.nx), U(g.ny), U(g.nz), U(lo), U(xy), U(xy), U(z), U(hi)},
-                         {{1, activeBricks}, {2, map}}, ceilDiv(nx, 8), ceilDiv(ny, 4), ceilDiv(nz, 4)));
-    };
-    mark(tNode, 15, h.bz, true, 0, 0);
-    mark(tCoarse, 14, 2 * h.bzC, true, 1, 0);
-    mark(tElem, 16, h.bz, false, 0, 1);
-    mark(tDesign, 16, h.bz, false, 0, 0);
     return out;
   }
-  Op fill(const wgpu::Buffer& Y, uint64_t words, Word value = U(0), uint32_t start = 0) {
-    return opThreads("setu", 0, {}, {U(double(words)), value, U(start), U(0)}, {{1, Y}}, words);
+  Op fill(const wgpu::Buffer& Y, uint64_t words, Word value = 0, uint32_t start = 0) {
+    const auto groups = std::max(1u, ceilDiv(words, 256));
+    const auto width = std::min(groups, 32768u);
+    return op3D("setu", 0, {}, {uint32_t(words), value, start}, {{1, Y}}, width, ceilDiv(groups, width), 1);
   }
-  Op sum(uint32_t groups, uint32_t slot, double totalF = 0) {
-    return op3D("sum", 0, {}, {U(groups), U(slot), F(totalF)}, {{1, part}, {2, S}}, 1, 1, 1);
+  // Shared by all the operators of a cycle (inc/grid.wgsl).
+  Words gridWords(const Level& a) const {
+    return {a.nex, a.ney, a.nez, a.nnx, a.nny, a.nnz};
   }
-
-  // ---------------------------------------------------------------- uniform words
-  Words gridWords(const Level& lv) const {
-    return {U(lv.nex), U(lv.ney), U(lv.nez), U(lv.nnx), U(lv.nny), U(lv.nnz), U(lv.stride), U(double(lv.nPlane))};
-  }
-  Words dpWords() const {
-    return {U(g.nx), U(g.ny), U(g.nz), U(double(N)), F(o.emin), F(o.e0), F(o.volPenalty / double(N)),
-            F(o.gamma / (SIGMA * g.ny * g.ny)), F(o.eps), F(o.mmMove), F(o.sdsTau), F(o.scaleMax)};
-  }
-
-  // ---------------------------------------------------------------- state kernels
-  // The first and last sweep use the same operators as the interior.
-  // At the active level the RHS is the applied load and X is persistent.
-  Op opJac0(uint32_t l, const wgpu::Buffer& Y, double omega) {
-    const auto& h = levels[l];
-    auto words = gridWords(h);
-    words.push_back(F(omega));
-    Binds b{{1, h.b}, {2, h.E}, {3, h.MASK}, {4, Y}};
-    return op3D("jac0", l, {}, words, b, ceilDiv(h.nnx, 16), ceilDiv(h.nny, 16), h.nnz);
+  Words params(size_t l, double omega = 0) const {
+    const auto& a = levels[l];
+    auto data = gridWords(a);
+    const bool design = Cref > 0 && l + 1 < levels.size();
+    data.insert(data.end(), {a.nex / 2 + 1, a.ney / 2 + 1, a.nez / 2 + 1, 1u << l,
+        F(o.emin), F(o.e0), F(o.volPenalty / N), F(o.gamma / (SIGMA * g.ny * g.ny)),
+        F(o.eps), F(o.mmMove), F(o.sdsTau), F(design ? std::max(o.scaleMax, 0.) : 0.),
+        F(Cref > 0 ? 1 / Cref : 0), F(omega)});
+    return data;
   }
 
-  Op opResidual(uint32_t l, const wgpu::Buffer& X, bool sparse = false) {
-    const auto &h = levels[l], &c = levels[l + 1];
-    auto words = gridWords(h);
-    words.insert(words.end(), {U(c.nnx), U(c.nny), U(c.nnz)});
-    Flags flags;
-    Binds b{{1, X}, {2, l ? h.b : r}, {3, h.E}, {4, h.MASK}, {5, c.MASK}, {6, c.b}};
-    if (!l) {
-      b.emplace_back(7, S);
-      flags.emplace_back("TOP", "1");
-      if (useRibbonLoad) flags.emplace_back("RIBBON", "1");
-      b.emplace_back(9, loadU);
-      if (useRibbonLoad) b.emplace_back(10, loadTexView);
+  // Descend through the same levels whichever root is active.
+  // The 32 x 8 workgroup in resrest injects 15 x 3 x 4 nodes.
+  std::array<uint32_t, 3> groups(size_t l) const {
+    const auto& a = levels[l + 1];
+    return {ceilDiv(a.nnx, 15), ceilDiv(a.nny, 3), ceilDiv(a.nnz, 4)};
+  }
+  Op descend(size_t l) {
+    const auto& a = levels[l];
+    const auto& child = levels[l + 1];
+    Binds b{{4, a.MASK}, {6, child.system}, {16, S}};
+    Flags f;
+    if (l == 0) {
+      b.insert(b.end(), {{1, V}, {2, r}, {3, phi}, {5, lag}, {12, low}});
+      f = {{"TOP", "1"}, {"MASK", std::to_string(maskMode())}};
+      bindMask(b);
+      if (useRibbonLoad) {
+        f.emplace_back("RIBBON", "1");
+        b.emplace_back(10, loadTexView);
+      } else {
+        b.emplace_back(9, loadU);
+      }
+      if (o.sparse) {
+        f.emplace_back("SPARSE", "1");
+        b.emplace_back(13, activeBricks);
+      }
+    } else {
+      b.emplace_back(2, a.system);
     }
-    if (sparse) {
-      flags.emplace_back("SPARSE", "1");
-      b.emplace_back(11, tCoarse);
+    auto [x, y, z] = groups(l);
+    return op3D("resrest", l, f, params(l), b, x, y, z);
+  }
+
+  Op smooth(size_t l, const wgpu::Buffer& from, const wgpu::Buffer& to, double weight) {
+    const auto& a = levels[l];
+    const bool leaf = l + 1 == levels.size();
+    Binds b{{3, a.system}, {4, a.MASK}, {8, S}};
+    if (l > 1) b.emplace_back(5, to);
+    Flags f;
+    if (leaf) {
+      if (from) b.emplace_back(1, from);
+      else f.emplace_back("ZERO", "1");
+    } else {
+      f.emplace_back("PROLONG", "1");
+      b.emplace_back(6, levels[l + 1].correction);
+      b.emplace_back(7, a.delta);
+      if (l == 1) {
+        f.emplace_back("INERTIA", "1");
+        b.emplace_back(11, low);
+      }
+      if (l + 2 < levels.size()) {
+        f.emplace_back("INHERIT", "1");
+        b.emplace_back(9, levels[l + 1].delta);
+        b.emplace_back(10, interp);
+      }
+    }
+    return op3D("bjac", l, f, params(l, weight / radius), b, ceilDiv(a.nnx, 31), ceilDiv(a.nny, 7), ceilDiv(a.nnz, 8));
+  }
+
+  Op relaxTop(bool state) {
+    Flags f{{"MASK", std::to_string(maskMode())}};
+    Binds b{{1, lag}, {3, levels[1].delta}, {4, S}, {5, phi}, {9, interp}};
+    bindMask(b);
+    if (state) {
+      f.emplace_back("STATE", "1");
+      b.insert(b.end(), {{2, r}, {6, V}});
+    }
+    if (o.sparse) {
+      f.emplace_back("SPARSE", "1");
       b.emplace_back(13, activeBricks);
-      b.emplace_back(12, low);
     }
-    return op3D("resrest", l, flags, words, b, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, h.bzC));
+    const auto& a = levels.front();
+    return op3D("relax", 0, f, params(0), b, ceilDiv(a.nnx, 32), ceilDiv(a.nny, 4), ceilDiv(a.nnz, 4));
   }
 
-  Op opSmooth(uint32_t l, const wgpu::Buffer& X, const wgpu::Buffer& Y, double omega,
-              const wgpu::Buffer& xc = nullptr, bool sparse = false, bool momentum = false) {
-    const auto& h = levels[l];
-    auto words = gridWords(h);
-    words.insert(words.end(), {F(omega), U(h.nex / 2 + 1), U(h.ney / 2 + 1), U(h.nez / 2 + 1)});
-    Binds b{{2, l ? h.b : r}, {3, h.E}, {4, h.MASK}, {5, Y}};
-    Flags flags;
-    if (momentum) {
-      b.emplace_back(8, S);
-      flags.emplace_back("INERTIA", "1");
+  void cycle(Ops& out) {
+    const size_t last = levels.size() - 1;
+    // Assemble both defects and normalize the returned displacement.
+    out.push_back(descend(0));
+    auto [x, y, z] = groups(0);
+    const uint32_t count = x * y * z;
+    out.push_back(op3D("sum", 0, {}, {count, 0, F(o.volPenalty / N)},
+                       {{1, gpu::Res(lag, 4 * N, count * 32)}, {2, S}}, 1, 1, 1));
+    for (size_t l = 1; l < last; ++l) out.push_back(descend(l));
+
+    // The final grid has only a displacement defect. Evaluate the
+    // Chebyshev smoother in decreasing order of its roots.
+    const auto& leaf = levels.back();
+    constexpr int degree = 6;
+    wgpu::Buffer prev;
+    for (int j = degree; j > 0; --j) {
+      const double t = std::sin(3.141592653589793 * j / (2 * degree + 1));
+      const auto& next = j % 2 ? leaf.correction : leaf.scratch;
+      out.push_back(smooth(last, prev, next, 1 / (t * t)));
+      prev = next;
     }
-    if (l) b.emplace_back(1, X);
-    else {
-      flags.emplace_back("TOP", "1");
-      b.emplace_back(7, part);
+    for (size_t l = last - 1; l > 0; --l) {
+      out.push_back(smooth(l, nullptr, levels[l].correction, 1.6));
     }
-    if (xc) {
-      flags.emplace_back("PROLONG", "1");
-      b.emplace_back(6, xc);
-    }
-    if (sparse) {
-      flags.emplace_back("SPARSE", "1");
-      b.emplace_back(11, tNode);
-      b.emplace_back(13, activeBricks);
-    }
-    return op3D("bjac", l, flags, words, b, ceilDiv(h.nnx, 15), ceilDiv(h.nny, 15), ceilDiv(h.nnz, h.bz));
+    out.push_back(relaxTop(true));
   }
 
-  std::array<uint32_t, 3> elemGroups() const {
-    return {ceilDiv(g.nx, 16), ceilDiv(g.ny, 16), ceilDiv(g.nz, levels[0].bz)};
-  }
-
-  // Recover the actual displacement on the touched elements. Store
-  // E(phi)^2 * u.K0.u / Cref for all subsequent design relaxations.
-  void energy(Ops& out, bool sparse) {
-    const auto& h = levels[0];
-    const auto gr = elemGroups();
-    auto words = gridWords(h);
-    words.push_back(F(Cref > 0 ? 1 / Cref : 1));
-    const auto groups = gr[0] * gr[1] * gr[2];
-    if (sparse) out.push_back(fill(part, 4 * groups));
-    Binds b{{1, V}, {3, E}, {4, h.MASK}, {5, S}, {7, AE}, {8, part}};
-    Flags flags;
-    if (useRibbonLoad) flags.emplace_back("RIBBON", "1");
-    if (sparse) {
-      flags.emplace_back("SPARSE", "1");
-      b.emplace_back(11, tElem);
-      b.emplace_back(12, low);
-    }
-    out.push_back(op3D("energy", 0, flags, words, b, gr[0], gr[1], gr[2], loadBinds()));
-    out.push_back(sum(groups, SL_FF));
-  }
-
-  Op opPoolE(uint32_t l) {
-    const auto &h = levels[l - 1], &c = levels[l];
-    return opThreads("poolE", l, {}, {U(c.nex), U(c.ney), U(c.nez), U(double(c.neP))},
-                     {{1, h.E}, {2, c.E}}, c.neP);
-  }
-  Op interpOp() { return opThreads("interpE16", 0, {}, dpWords(), {{1, phi}, {2, E}}, levels[0].neP); }
-  Ops hierarchyOps() {
-    Ops out;
-    for (uint32_t l = 2; l < levels.size(); l++) out.push_back(opPoolE(l));
-    return out;
-  }
-
-  // Fourth-kind Chebyshev roots, in reverse order on the way down.
-  // On the smallest grid just apply the longer polynomial once.
-  wgpu::Buffer coarseCycle(Ops& out, uint32_t l) {
-    const Level& lv = levels[l];
-    const bool last = l + 1 == levels.size();
-    static const std::string degs = std::getenv("TOPOPT_DEG") ? std::getenv("TOPOPT_DEG") : "";  // per level from 1 on, e.g. "2344"; the last one repeats
-    static const uint64_t smallCells = std::getenv("TOPOPT_DEG_CELLS") ? std::strtoull(std::getenv("TOPOPT_DEG_CELLS"), nullptr, 10) : 0;
-    static const int smallDeg = std::getenv("TOPOPT_DEG_SMALL") ? std::atoi(std::getenv("TOPOPT_DEG_SMALL")) : 6;
-    int deg = degs.empty() ? (l == 1 ? 1 : CHEB_DEGC) : degs[std::min<size_t>(l - 1, degs.size() - 1)] - '0';
-    if (smallCells > 0) deg = uint64_t(lv.nex) * lv.ney * lv.nez <= smallCells ? smallDeg : CHEB_DEGC;
-    deg = last ? 6 : std::clamp(deg, 1, 8);
-    auto weight = [&](int j) {
-      if (deg == 1) return 1.77 / radius;
-      const double x = std::sin(3.14159265358979323846 * j / (2 * deg + 1));
-      return 1 / (radius * (last ? 1.0 : 0.95) * x * x);
-    };
-    const wgpu::Buffer bufs[2] = {lv.xA, lv.xB};
-    int cur = 1;
-    out.push_back(opJac0(l, bufs[cur], weight(deg)));
-    for (int s = 1; s < deg; s++) {
-      out.push_back(opSmooth(l, bufs[cur], bufs[1 - cur], weight(deg - s)));
-      cur ^= 1;
-    }
-    if (last) return bufs[cur];
-    out.push_back(opResidual(l, bufs[cur]));
-    const wgpu::Buffer xc = coarseCycle(out, l + 1);
-    // A one-sweep level has not touched xA yet. On the first such
-    // level we can carry the last correction without a history buffer.
-    for (int s = 0; s < deg; s++) {
-      out.push_back(opSmooth(l, bufs[cur], bufs[1 - cur], weight(s + 1), s == 0 ? xc : nullptr, false, l == 1 && deg == 1));
-      cur ^= 1;
-    }
-    return bufs[cur];
-  }
-
-  // The last sweep adds the correction in the local basis. The smooth
-  // part advances on the whole domain, including inactive bricks.
-  void stateStep(Ops& out, bool sparse = false) {
-    const auto &h = levels[0], &c = levels[1];
-    const auto nx = ceilDiv(h.nnx, 15), ny = ceilDiv(h.nny, 15), nz = ceilDiv(h.nnz, h.bz);
-    if (sparse) out.push_back(fill(c.b, c.b.GetSize() / 4));
-    out.push_back(opResidual(0, V, sparse));
-    const auto xc = coarseCycle(out, 1);
-    if (sparse) out.push_back(fill(part, 4 * nx * ny * nz));
-    // Keep the highest-frequency error modes from changing sign on each sweep.
-    out.push_back(opSmooth(0, nullptr, V, 1.0 / radius, xc, sparse));
-    out.push_back(sum(nx * ny * nz, SL_RZ));
-    if (sparse) {
-      out.push_back(op3D("advance", 0, {}, gridWords(c), {{1, low}, {2, xc}},
-                         ceilDiv(c.nnx, 32), ceilDiv(c.nny, 4), c.nnz));
-    }
-    energy(out, sparse);
-  }
-
-  // ---------------------------------------------------------------- design kernels
   // cells that the design step must not move: 0 none, 1 the load pad (a box in a uniform), 2 the region mask
   int maskMode() const { return useRegions ? 2 : (useLoadPad() ? 1 : 0); }
-  void bindMask(int mode, Binds& binds, Binds& extra) const {
-    if (mode == 2) binds.emplace_back(8, regMask);
-    else if (mode == 1) extra.emplace_back(8, padU);
-  }
-
-  // Restrict the weighted fine gradient with the transpose of the
-  // trilinear stencil. Cache the old design while reading it so
-  // independent tiles can update phi in place on the return sweep.
-  void gradient(Ops& out, bool sparse = false) {
-    const int mode = maskMode();
-    const auto tile = elemGroups();
-    Binds b{{1, phi}, {2, AE}, {3, dX}, {4, S}, {5, part}, {6, phiR}}, extra;
-    bindMask(mode, b, extra);
-    Flags flags{{"MASK", std::to_string(mode)}};
-    if (sparse) {
-      flags.emplace_back("SPARSE", "1");
-      extra.emplace_back(11, tDesign);
-    }
-    out.push_back(op3D("gradbx", 0, flags, dpWords(), b, tile[0], tile[1], tile[2], extra));
-    out.push_back(sum(tile[0] * tile[1] * tile[2], SL_STATS + 3));
+  void bindMask(Binds& binds) const {
+    if (useRegions) binds.emplace_back(8, regMask);
+    else if (useLoadPad()) binds.emplace_back(8, padU);
   }
 
   const Program& program() {
     if (passes) return *passes;
     Program p;
-    if (o.sparse) {
-      p.activity = activityOps();
-      p.activity.push_back(fill(dX, N / 4));
-    }
-    p.state = hierarchyOps();
-    stateStep(p.state, o.sparse);
-    auto& d = p.design;
-    gradient(d, o.sparse && o.scaleMax > 0);
-    if (o.scaleMax <= 0) return passes.emplace(std::move(p));
-    const auto& c = levels[1];
-    d.push_back(op3D("transfer", 0, {}, dpWords(), {{1, dX}, {2, correction}}, ceilDiv(c.nex, 64), c.ney / 2, c.nez));
-    const auto gr = elemGroups();
-    Binds b{{1, phiR}, {2, AE}, {3, correction}, {4, S}, {5, phi}, {6, E}, {7, c.E}}, extra{{9, interp}};
-    Flags flags{{"MASK", std::to_string(maskMode())}};
-    bindMask(maskMode(), b, extra);
-    if (o.sparse) {
-      flags.emplace_back("SPARSE", "1");
-      extra.emplace_back(11, tDesign);
-    }
-    d.push_back(op3D("sri", 0, flags, dpWords(), b, gr[0], gr[1], gr[2], extra));
+    if (o.sparse) p.activity = activityOps();
+    cycle(p.state);
+    if (o.scaleMax > 0 && o.stateEvery > 1) p.fine.push_back(relaxTop(false));
     return passes.emplace(std::move(p));
   }
 
@@ -899,11 +684,10 @@ struct Field {
     passes.reset();
     program();
     previous = loadProfile();
-    if (useLoadPad()) pipe("padmove", 0, {{"MODE", "restore"}, {"MASK", "1"}});
+    if (useLoadPad()) pipe("padmove", {{"MODE", "restore"}, {"MASK", "1"}});
     if (o.followLoad) {
-      if (o.sparse) pipe("compose", 0, {{"SNAPSHOT", "0"}});
-      pipe("follow", 0, {{"REGIONS", "0"}});
-      if (useRegions) pipe("follow", 0, {{"REGIONS", "1"}});
+      pipe("follow", {{"REGIONS", "0"}});
+      if (useRegions) pipe("follow", {{"REGIONS", "1"}});
     }
   }
 
@@ -913,13 +697,9 @@ struct Field {
     appliedMask = maskMode();
     if (!useRegions && regMask) enc.ClearBuffer(regMask);
     if (useRegions) {
-      // as in init: the regions are evaluated on the fresh design, there is nothing to restore under them
-      if (!regUInit) regUInit = uniform(64 + Solver::kMaxPrimitives * 48);
-      writeRegionUniforms(initialized ? 2 : 1, regUInit);
-      ops.push_back(opRegionUpdate(regUInit));
+      ops.push_back(opRegionUpdate(initialized ? Impose : Initialize));
     } else if (useLoadPad()) {
       // The initial pad is backed by void. Later restrictions save the free material.
-      updateLoadPad();
       movePad(ops, ops);
       if (!initialized) {
         encode(enc, {{name, ops}}, ts);
@@ -933,8 +713,8 @@ struct Field {
   Op freeOp(bool down, Field& c) {
     Field& src = down ? *this : c;
     const int mode = src.appliedMask;
-    Binds binds{{1, src.phi}, {2, down ? gpu::Res(c.phi) : gpu::Res(correction)}, {4, c.phiBase}}, extra;
-    if (down) binds.emplace_back(5, phiR);
+    Binds binds{{1, src.phi}, {2, down ? gpu::Res(c.phi) : gpu::Res(levels[1].delta)}, {4, c.phiBase}};
+    if (down) binds.emplace_back(5, anchor);
     if (mode == 2) {
       if (down) binds.emplace_back(3, src.phiSave);
       binds.emplace_back(8, src.regMask);
@@ -944,72 +724,46 @@ struct Field {
         queue.WriteBuffer(src.downPadU, 0, &*src.padPrev, sizeof(Box));
         binds.emplace_back(3, src.padSave);
       }
-      extra.emplace_back(8, down ? src.downPadU : src.padU);
+      binds.emplace_back(8, down ? src.downPadU : src.padU);
     }
     return op3D("downphi", 0, {{"MASK", std::to_string(mode)}, {"DOWN", b01(down)}},
-                {U(src.g.nx), U(src.g.ny), U(src.g.nz)}, binds,
-                ceilDiv(c.g.nx, 64), ceilDiv(c.g.ny, 4), c.g.nz, extra);
+                {src.g.nx, src.g.ny, src.g.nz}, binds,
+                ceilDiv(c.g.nx, 64), ceilDiv(c.g.ny, 4), c.g.nz);
   }
 
   // Hierarchical basis: u = scale * (V + P low). Only the
   // coincident nodes are needed for a change of optimization depth.
-  void ensureBasis() {
-    if (!low) low = buf(levels[1].nn * 16);
-  }
-
   Op basis(Field& c, bool down) {
     const auto &f = levels[0], &h = levels[1];
-    ensureBasis();
     Binds b{{1, V}, {2, c.V}, {3, low}, {4, h.MASK}, {5, S}};
     if (!down) {
-      c.ensureBasis();
       b.emplace_back(6, c.S);
       b.emplace_back(7, c.low);
-      buffered = true;
     }
     return op3D("basis", 0, {{"DOWN", b01(down)}},
-                {U(h.nnx), U(h.nny), U(h.nnz), U(h.stride), U(double(h.nPlane)), U(f.nny), U(f.stride), U(double(f.nPlane))},
+                {h.nnx, h.nny, f.nnx, f.nny},
                 b, ceilDiv(h.nnx, 32), ceilDiv(h.nny, 4), h.nnz);
   }
 
-  // A geometric warp resamples u itself. The diagnostics use a scaled
-  // copy in the shared scratch buffer and leave the iterate untouched.
-  void compose(Ops& out, bool snapshot = false) {
-    if (!buffered && !snapshot) return;
+  Op snapshot() {
     const auto& h = levels[0];
-    ensureBasis();
-    Binds b{{1, V}, {2, h.MASK}, {12, low}};
-    if (snapshot) {
-      b.emplace_back(3, r);
-      b.emplace_back(4, S);
-    }
-    out.push_back(op3D("compose", 0, {{"SNAPSHOT", b01(snapshot)}}, gridWords(h), b,
-                       ceilDiv(h.nnx, 32), ceilDiv(h.nny, 4), h.nnz));
-    if (!snapshot) {
-      out.push_back(fill(low, low.GetSize() / 4));
-      buffered = false;
-    }
+    return op3D("compose", 0, {}, params(0), {{1, V}, {2, h.MASK}, {3, snapshotV}, {4, S}, {12, low}},
+                ceilDiv(h.nnx, 32), ceilDiv(h.nny, 4), h.nnz);
   }
 
-  // The suffix may have served another level since the last relaxation.
-  // Rebuild its material and its element weights before using them.
+  // A level change or an edit invalidates the
+  // previous correction, which may now belong to a different root.
   void refresh(Ops& out) {
     local = 0;
     out.push_back(fill(S, 1, F(0), SL_INERTIA));
     if (useRibbonLoad) ribbonLoad(out);
-    out.push_back(interpOp());
-    out.push_back(opPoolE(1));
-    if (o.sparse) out.push_back(fill(AE, levels[0].neP));
   }
 
   void restrictTo(Field& c, const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
     Ops ops{freeOp(true, c), basis(c, true), fill(c.S, 1, F(1), SL_SCALE)};
     // The injected coefficients overwrite c.V. Discard the old
     // background, including corrections left by diagnostic snapshots.
-    if (c.buffered) {
-      ops.push_back(fill(c.low, c.low.GetSize() / 4));
-      c.buffered = false;
-    }
+    ops.push_back(fill(c.low, c.low.GetSize() / 4));
     if (o.followLoad && previous.size() == g.nx + 1) {
       c.previous.resize(c.g.nx + 1);
       for (uint32_t x = 0; x <= c.g.nx; ++x) {
@@ -1023,13 +777,14 @@ struct Field {
   }
 
   void correctFrom(Field& c, const wgpu::CommandEncoder& enc, const PassTimestamps& ts, bool resume) {
-    Ops ops{freeOp(false, c), op3D("upphi", 0, {}, dpWords(), {{1, correction}, {2, phi}, {3, phiR}, {4, interp}},
-                                    ceilDiv(g.nx, 64), ceilDiv(g.ny, 4), g.nz)};
+    Ops ops{freeOp(false, c), op3D("upphi", 0, {}, params(0), {{1, levels[1].delta}, {2, phi}, {3, anchor}, {4, interp}},
+                                    ceilDiv(g.nx, 64), ceilDiv(g.ny, 4), g.nz / 4)};
     imposeControls(enc, ts, ops, "correct");
     if (resume) {
       ops.push_back(basis(c, false));
-      if (!o.sparse) compose(ops);
       refresh(ops);
+      // The last fine-grid step size belongs to the previous pose.
+      ops.push_back(fill(S, 1, F(.15), SL_INERTIA + 1));
       if (o.followLoad) previous = loadProfile();
     }
     encode(enc, {{"correct", ops}}, ts);
@@ -1084,24 +839,23 @@ struct Field {
         shift[x] = {dy * w, dz * w, floor ? now[x][0] : start, previous[x][2] - now[x][2]};
       }
       const auto bytes = shift.size() * sizeof(shift[0]);
-      if (!motion) motion = buf(bytes);
+      if (!motion) motion = uniform(((g.nx << levels.front().l) + 2) * 16ull);
       queue.WriteBuffer(motion, 0, shift.data(), bytes);
       const auto& h = levels[0];
       const bool masked = appliedMask == 2 && !bare;
-      Binds b{{1, phi}, {2, V}, {3, motion}, {6, phiR}, {7, r}, {8, h.MASK}};
+      Binds b{{1, phi}, {2, V}, {3, motion}, {6, anchor}, {7, r}, {8, h.MASK}, {9, low}};
       if (masked) {
         b.emplace_back(4, regMask);
         b.emplace_back(5, phiSave);
-        writeRegionUniforms(2, regU);
       }
-      compose(result);
       result.push_back(op3D("follow", 0, {{"REGIONS", b01(masked)}},
-                            {U(g.nx), U(g.ny), U(g.nz), U(h.stride), U(double(h.nPlane)), U(floor)},
+                            {g.nx, g.ny, g.nz, uint32_t(floor)},
                             b, ceilDiv(h.nnx, 32), ceilDiv(h.nny, 4), h.nnz));
       encode(enc, {{name, result}}, ts);
       result.clear();
-      enc.CopyBufferToBuffer(r, 0, V, 0, h.nVec * 4);
-      enc.CopyBufferToBuffer(phiR, 0, phi, 0, N * 4);
+      enc.ClearBuffer(low);
+      enc.CopyBufferToBuffer(r, 0, V, 0, V.GetSize());
+      enc.CopyBufferToBuffer(anchor, 0, phi, 0, N * 4);
     }
     previous = std::move(now);
     return moved;
@@ -1109,18 +863,17 @@ struct Field {
 
   // Bare patches only change loadU. A warp or new mask needs updated material.
   void controls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-    if (!controlsPending && passes) return;
     Ops ctrl;
     bool warped = false;
     if (controlsPending) {
       Ops pad;
       if (maskMode() == 1 || appliedMask == 1) movePad(pad, ctrl);
       warped = followLoad(enc, ts, ctrl, "ctrl");
-      if (useRegions || appliedMask == 2) ctrl.push_back(opRegionUpdate());
+      if (useRegions || appliedMask == 2) ctrl.push_back(opRegionUpdate(warped ? Impose : Edit));
       ctrl.insert(ctrl.end(), pad.begin(), pad.end());
       appliedMask = maskMode();
     }
-    if (!o.sparse) compose(ctrl);
+
     if (warped || !ctrl.empty() || !passes) {
       refresh(ctrl);
       encode(enc, {{"ctrl", ctrl}}, ts);
@@ -1131,33 +884,24 @@ struct Field {
 
   uint32_t local = 0;
   void relax(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-    controls(enc, ts);
     const auto& p = program();
-    if (o.scaleMax <= 0 || local % std::max(o.stateEvery, 1) == 0) {
-      if (o.sparse) {
-        encode(enc, {{"activity", p.activity}}, ts);
-        buffered = true;
-      }
-      encode(enc, {{"state", p.state}}, ts);
+    if (o.scaleMax > 0 && local % std::max(o.stateEvery, 1)) {
+      encode(enc, {{"design", p.fine}}, ts);
+    } else {
+      encode(enc, {{"activity", p.activity}, {"state", p.state}}, ts);
     }
-    // A frozen solve still needs volume and perimeter for the exact
-    // design being audited. They won't change until another edit.
-    if (o.scaleMax > 0 || local == 0) encode(enc, {{"design", p.design}}, ts);
     ++local;
   }
 
-  Stats statsFrom(const std::vector<float>& Sv) {
-    const double forceNorm = std::sqrt(std::max(0.f, Sv[SL_FF]));
+  Stats statsFrom(const Totals& t) const {
     Stats st;
-    const uint32_t b = SL_STATS;
-    const double fv = Sv[b], rv = Sv[b + 1];
-    st.C = (fv + rv) / Cref;  // variational estimate 2 f.v - v.K.v = f.v + r.v
-    st.vol = Sv[b + 3];
-    st.per = Sv[b + 4];
+    st.C = (double(t.fu) + t.ru) / Cref;  // 2 f.u - u.K.u = f.u + r.u
+    st.vol = t.volume;
+    st.per = t.perimeter;
     st.J = st.C + st.vol + st.per;
-    st.volFrac = double(Sv[b + 5]) / double(N);
-    st.phiMean = double(Sv[b + 6]) / double(N);
-    st.res = std::sqrt(std::max(double(Sv[b + 2]), 0.0)) / (forceNorm != 0 ? forceNorm : 1);
+    st.volFrac = double(t.mass) / N;
+    st.phiMean = double(t.phase) / N;
+    st.res = std::sqrt(double(t.rr) / (t.ff > 0 ? t.ff : 1));
     return st;
   }
 };
@@ -1168,8 +912,8 @@ struct Solver::Impl {
   std::vector<Field> fields;
   size_t depth = 0, lastLevel = 0;
   uint64_t iter = 0, lastMove = 0;
-  int moveSteps = 0;
-  bool edited = false, dirty = false;
+  double travel = 0;
+  bool dirty = false;
   bool haveScene = false, ready = false;
   int initSteps = 0;
   Ops initBatch;
@@ -1181,27 +925,18 @@ struct Solver::Impl {
   Field& fine() { return fields.front(); }
   Field& current() { return fields[depth]; }
 
-  void buildLevels(Grid g, const SolverParams& o) {
+  void buildLevels(Grid g) {
     uint32_t nex = g.nx, ney = g.ny, nez = g.nz;
     for (uint32_t l = 0;; l++) {
       Level lv;
       lv.l = l; lv.nex = nex; lv.ney = ney; lv.nez = nez;
       lv.nnx = nex + 1; lv.nny = ney + 1; lv.nnz = nez + 1;
       lv.nn = uint64_t(lv.nnx) * lv.nny * lv.nnz;
-      lv.stride = ceilDiv(lv.nnx, 16) * 16;
-      lv.nPlane = uint64_t(lv.stride) * lv.nny * lv.nnz;
-      lv.nVec = 3 * lv.nPlane;
       lv.maskStride = ceilDiv(lv.nnx, 8);
       lv.maskWords = uint64_t(lv.maskStride) * lv.nny * lv.nnz;
-      lv.neP = uint64_t(nex) * ney * ceilDiv(nez, 2);
-      lv.bz = nez >= 64 ? 16 : 4;
-      // A restriction tile spans twice this many fine z layers. Keep it local to the active set.
-      lv.bzC = nez >= 64 ? 8 : 4;
-      lv.eScale = pow2Floor(2048.0 / std::max(o.e0 * double(1u << l), 1e-30));
       levels.push_back(lv);
-      // Pool to the last factor of two. Only the final z plane can
-      // lack a partner, and the elasticity kernels read it by index.
-      if (((nex | ney | nez) & 1u) || (l && std::max({nex, ney, nez}) <= 4)) break;
+      // Retain at least two descents for each eligible starting grid.
+      if (((nex | ney | nez) & 1u) || (l >= 4 && std::max({nex, ney, nez}) <= 4)) break;
       nex /= 2; ney /= 2; nez /= 2;
     }
   }
@@ -1211,7 +946,7 @@ struct Solver::Impl {
   static SolverParams parameters(SolverParams p, size_t l) {
     if (l) {
       p.stateEvery = 1;
-      p.scaleMax = p.scaleMax > 0 ? 1.55 : 0;
+      p.scaleMax *= 2;
       if (p.loadPad) p.loadPad = (p.loadPad + (1 << l) - 1) >> l;
     }
     return p;
@@ -1229,13 +964,11 @@ struct Solver::Impl {
       s.queue = device.GetQueue();
       s.levels = std::span(levels).subspan(l);
       s.o = parameters(params, l);
-      if (!l) {
-        s.workspace();
-      }
+      if (!l) s.workspace();
       s.allocate(l ? &fine() : nullptr);
       if (l) {
         const auto& f = fine();
-        if (f.patch) s.setLoad(f.load);
+        if (f.patch) s.updatePatch(f.load);
         if (f.useRegions) s.setPrimitives(f.lastPrims, {f.useRibbonLoad, f.lastTotalF});
         if (ready) s.prepare(std::ldexp(f.Cref, int(l)));
       }
@@ -1245,31 +978,24 @@ struct Solver::Impl {
   size_t target() const {
     const auto& o = fields.front().o;
     const uint64_t age = iter - lastMove;
-    const int limit = edited ? std::min(o.coarseOnMove, moveSteps) : o.coarseStart;
-    if (age >= uint64_t(std::max(0, limit))) return 0;
-    const bool quarter = !edited && age < uint64_t(std::max(0, o.coarseStart2));
+    const double limit = travel ? std::min<double>(o.coarseOnMove, 2 + 4 * travel) : o.coarseStart;
+    if (double(age) >= limit) return 0;
+    const bool quarter = !travel && age < uint64_t(std::max(0, o.coarseStart2));
     return std::min<size_t>(fields.size() - 1, quarter ? 2 : 1);
   }
 
-  void moved() {
+  void moved(double distance) {
     if (!ready) return;
-    // Measure the excursion from the fine anchor in cells. A subcell
-    // nudge only needs a short visit. Regions can change at fixed load.
+    // Measure pointer travel in cells on the original grid. A new
+    // mask or force magnitude may change without a translation.
     const auto& f = fine();
-    if (!depth || !edited) moveSteps = 0;
-    float distance = 0;
-    if (f.o.followLoad && !f.previous.empty()) {
-      const auto profile = f.loadProfile();
-      for (size_t x = 0; x < profile.size(); ++x)
-        for (int i = 0; i < 3; ++i) distance = std::max(distance, std::abs(f.previous[x][i] - profile[x][i]));
-    }
-    if (distance > 0) moveSteps = std::max(moveSteps, 2 + int(std::ceil(4 * distance)));
-    else if (!moveSteps) moveSteps = f.o.coarseOnMove;
-    edited = true;
+    const float cells = distance > 0 ? float(distance) : float(std::max(4, f.o.coarseOnMove));
+    // Use the same decaying distance for the visit length and
+    // the step size. An eased release should not erase all motion.
+    travel = (depth ? 0.875 * travel : 0) + cells;
     lastMove = iter;
     auto& next = fields[target()];
-    // Discard momentum from the old load before the first state cycle.
-    next.writeFloats(next.S, SL_INERTIA, {0, 0, 2});
+    next.writeFloats(next.S, SL_INERTIA, {0, std::min(0.35f, float(travel / 64))});
   }
 
   void submitInit(Ops first = {}) {
@@ -1289,18 +1015,19 @@ struct Solver::Impl {
     stats = {};
     statsSerial = 0;
     iter = lastMove = depth = lastLevel = 0;
-    edited = dirty = false;
+    travel = 0;
+    dirty = false;
     lastLevel = depth = target();
     auto& s = current();
     if (!haveScene || !(s.patch || s.useRibbonLoad)) throw std::logic_error("topopt::Solver: missing supports or load");
     auto enc = s.device.CreateCommandEncoder();
     for (auto& f : fields) {
-      f.initialized = f.buffered = false;
+      f.initialized = false;
       f.Cref = 0;
       enc.ClearBuffer(f.V);
-      enc.ClearBuffer(f.phiR);
+      enc.ClearBuffer(f.anchor);
       if (f.phiBase) enc.ClearBuffer(f.phiBase);
-      f.writeFloats(f.S, SL_MOTION, {0, 1});
+      f.writeFloats(f.S, SL_INERTIA, {0, 1, 0, 1});
       if (f.low) enc.ClearBuffer(f.low);
     }
     Ops init{s.fill(s.phi, s.N, F(s.o.phi0))};
@@ -1310,21 +1037,21 @@ struct Solver::Impl {
     s.queue.Submit(1, &cmd);
     Ops first;
     s.refresh(first);
-    for (auto& op : s.hierarchyOps()) first.push_back(op);
-    s.gradient(first);
+
     initSteps = 0;
     initBatch.clear();
-    for (int step = 0; step < 4; step++) s.stateStep(initBatch);
+    s.passes.reset();
+    const auto& steps = s.program().state;
+    for (int i = 0; i < 4; ++i) initBatch.insert(initBatch.end(), steps.begin(), steps.end());
     submitInit(first);
   }
 
-  void finish(const std::vector<float>& sv) {
-    const double fv = sv[SL_STATS];
-    if (std::abs(sv[SL_RZ]) > 1e-7 * fv && initSteps < 36) {
+  void finish(const Totals& t) {
+    if (t.rr > .001 * t.ff && initSteps < 80) {
       submitInit();
       return;
     }
-    const double ref = std::ldexp(fv + sv[SL_STATS + 1], -int(depth));
+    const double ref = std::ldexp(double(t.fu) + t.ru, -int(depth));
     if (!(ref > 0) || !std::isfinite(ref)) throw std::runtime_error("topopt::Solver: invalid reference compliance");
     initBatch.clear();
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -1332,12 +1059,10 @@ struct Solver::Impl {
       f.prepare(std::ldexp(ref, int(i)));
       if (!i) continue;
       auto& h = fields[i - 1];
-      h.ensureBasis();
-      h.pipe("upphi", 0);
-      if (!h.o.sparse) h.pipe("compose", 0, {{"SNAPSHOT", "0"}});
+      h.pipe("upphi");
       for (const char* dir : {"0", "1"}) {
-        h.pipe("basis", 0, {{"DOWN", dir}});
-        h.pipe("downphi", 0, {{"MASK", std::to_string(h.maskMode())}, {"DOWN", dir}});
+        h.pipe("basis", {{"DOWN", dir}});
+        h.pipe("downphi", {{"MASK", std::to_string(h.maskMode())}, {"DOWN", dir}});
       }
     }
     ready = true;
@@ -1356,26 +1081,36 @@ struct Solver::Impl {
     dirty = false;
   }
 
-  // Restriction saves an anchor only on entry. Any number of display
-  // passes may read it before the next relaxation on the finer grid.
-  void step(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-    if (!ready) throw std::logic_error("topopt::Solver: update before initialization");
-    const size_t wanted = target();
-    while (depth < wanted) {
-      fields[depth].restrictTo(fields[depth + 1], enc, ts);
-      ++depth;
-    }
+  void resume(const wgpu::CommandEncoder& enc, const PassTimestamps& ts, size_t wanted) {
     while (depth > wanted) {
       fields[depth - 1].correctFrom(fields[depth], enc, ts, true);
       --depth;
     }
+  }
+
+  // Traverse the same grids for an edit whether paused or running.
+  // When leaving a coarse grid, move its material before transferring
+  // it. On entry, restrictTo moves the newly restricted material.
+  void controls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    const size_t wanted = target();
+    auto& f = current();
+    if (depth == wanted && !f.controlsPending && f.passes) return;
+    if (depth >= wanted) f.controls(enc, ts);
+    while (depth < wanted) {
+      fields[depth].restrictTo(fields[depth + 1], enc, ts);
+      ++depth;
+    }
+    resume(enc, ts, wanted);
+    dirty = depth != 0;
+  }
+
+  void step(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    if (!ready) throw std::logic_error("topopt::Solver: update before initialization");
+    controls(enc, ts);
     current().relax(enc, ts);
     lastLevel = depth;
     ++iter;
-    if (depth > target()) {
-      fields[depth - 1].correctFrom(fields[depth], enc, ts, true);
-      --depth;
-    }
+    resume(enc, ts, target());
     dirty = depth != 0;
     if (!fine().o.deferShow) show(enc, ts);
   }
@@ -1384,7 +1119,7 @@ struct Solver::Impl {
 Solver::Solver(const wgpu::Device& device, Grid grid, const SolverParams& params) : d_(std::make_unique<Impl>()) {
   if (!grid.nx || !grid.ny || !grid.nz) throw std::invalid_argument("topopt::Solver: empty grid");
   if ((grid.nx | grid.ny | grid.nz) & 3u) throw std::invalid_argument("topopt::Solver: grid sizes must be multiples of 4");
-  d_->buildLevels(grid, params);
+  d_->buildLevels(grid);
   d_->fields.reserve(3);
   d_->ensureFields(device, params);
 }
@@ -1409,16 +1144,16 @@ void Solver::setParams(const SolverParams& p) {
     const bool widthChanged = f.o.coarseVoidStrip != params.coarseVoidStrip;
     if (f.o.followLoad != params.followLoad) f.previous = f.loadProfile();
     f.o = params;
+    f.local = 0;
     f.passes.reset();
-    f.variants.clear();
     f.ops.clear();
     if (widthChanged && i && f.useRegions) {
-      f.writeRegionUniforms(false);
+      f.writeRegionUniforms();
       f.controlsPending = f.initialized;
     }
-    if (padChanged && f.patch && !f.useRibbonLoad) {
-      f.patchCurrent = false;
-      f.setLoad(f.load);
+    if (padChanged && f.patch) {
+      f.patch.reset();
+      f.updatePatch(f.load);
       f.controlsPending = f.initialized;
     }
   }
@@ -1430,14 +1165,36 @@ void Solver::setScene(std::span<const Support> supports) {
 }
 
 void Solver::setLoad(const Load& load) {
+  const auto& l = d_->fine().load;
+  const auto g = grid();
+  const double distance = std::max({g.nx * std::abs(load.cx - l.cx), g.ny * std::abs(load.cy - l.cy),
+                                    g.nz * std::abs(load.cz - l.cz)});
   bool moved = false;
-  for (auto& f : d_->fields) moved |= f.setLoad(load);
-  if (moved) d_->moved();
+  for (auto& f : d_->fields) {
+    if (f.useRibbonLoad) {
+      f.useRibbonLoad = false;
+      f.passes.reset();
+      f.patch.reset();
+    }
+    moved |= f.updatePatch(load);
+  }
+  if (moved) d_->moved(distance);
 }
 
 void Solver::setPrimitives(std::span<const Primitive> primitives, const RegionOptions& options) {
+  const auto& f = d_->fine();
+  const auto& prev = f.lastPrims;
+  if (f.useRegions && options.ribbonLoad == f.useRibbonLoad && options.totalF == f.lastTotalF &&
+      std::equal(prev.begin(), prev.end(), primitives.begin(), primitives.end())) return;
+  double distance = 0;
+  if (prev.size() == primitives.size()) {
+    for (size_t i = 0; i < prev.size(); ++i)
+      for (int k = 0; k < 3; ++k)
+        distance = std::max({distance, std::abs(prev[i].a[k] - primitives[i].a[k]),
+                             std::abs(prev[i].b[k] - primitives[i].b[k])});
+  }
   for (auto& f : d_->fields) f.setPrimitives(primitives, options);
-  d_->moved();
+  d_->moved(distance * grid().ny);
 }
 
 void Solver::clearRegions() {
@@ -1446,16 +1203,15 @@ void Solver::clearRegions() {
 
 void Solver::encodeControls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
   if (!ready()) return;
-  auto& c = d_->current();
-  if (d_->depth && c.controlsPending) d_->dirty = true;
-  c.controls(enc, ts);
+  d_->controls(enc, ts);
+  if (!params().deferShow) d_->show(enc, ts);
 }
 
 void Solver::encodeShow(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) { d_->show(enc, ts); }
 void Solver::init() { d_->init(); }
 void Solver::update() {
   auto& s = *d_;
-  std::vector<float> v;
+  Totals v;
   if (!s.readback.take(v)) return;
   if (!s.ready) {
     s.finish(v);
@@ -1494,14 +1250,19 @@ const wgpu::Buffer& Solver::displacement() const {
     auto& h = d_->fields[i - 1];
     ops.push_back(h.basis(d_->fields[i], false));
   }
-  enc.ClearBuffer(f.r);  // snapshots include padding between rows
-  f.compose(ops, true);
+  if (!f.snapshotV) f.snapshotV = f.buf(displacementFloats() * 4);
+  enc.ClearBuffer(f.snapshotV);  // snapshots include padding between rows
+  ops.push_back(f.snapshot());
   f.encode(enc, {{"displacement", ops}});
   auto cmd = enc.Finish();
   f.queue.Submit(1, &cmd);
-  return f.r;
+  return f.snapshotV;
 }
-uint64_t Solver::displacementFloats() const { return d_->levels[0].nVec; }
+uint64_t Solver::displacementFloats() const {
+  const Grid g = grid();
+  const uint64_t stride = ceilDiv(g.nx + 1, 16) * 16;
+  return 3 * stride * (g.ny + 1) * (g.nz + 1);
+}
 int Solver::levels() const { return int(d_->levels.size()); }
 std::vector<Solver::ShaderText> Solver::shaderSources() const { return d_->kernels.sources; }
 uint64_t Solver::bufferBytes() const {
