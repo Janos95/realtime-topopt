@@ -24,7 +24,3 @@ struct Work { x: f32, y: f32, z: f32 }
 fn compress(v: vec3f) -> Work { return Work(v.x, v.y, v.z); }
 fn expand(q: Work) -> vec3f { return vec3f(q.x, q.y, q.z); }
 #endif
-
-fn read3(v: ptr<storage, array<f32>, read>, i: u32, count: u32) -> vec3f {
-  return vec3f((*v)[i], (*v)[i + count], (*v)[i + 2u * count]);
-}

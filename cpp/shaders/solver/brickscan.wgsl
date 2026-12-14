@@ -57,6 +57,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     // Include every brick touching a loaded node, on both sides of a boundary.
     let start = vec3f(4u * b);
     hit = hit || (all(start <= ceil(L.hi)) && all(start + 4.0 >= floor(L.lo)));
+    hit = hit || (L.planeFy != 0.0 && start.y <= ceil(L.hi.y) && start.y + 4.0 >= floor(L.lo.y));
 #endif
     hit = hit || strained(b);
   }

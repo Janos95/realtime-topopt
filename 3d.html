@@ -18,6 +18,7 @@
   body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
   main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 32px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
+  h1 a { float: right; font-size: 14px; }
   .stage { position: relative; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #f4f4f2; touch-action: none; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   #overlay { cursor: grab; user-select: none; }
@@ -38,7 +39,7 @@
 </head>
 <body>
 <main>
-  <h1>Realtime 3D topology optimization</h1>
+  <h1>Realtime 3D topology optimization <a href="./">Try 2D</a></h1>
   <div class="stage" id="stage">
     <canvas id="gpu"></canvas>
     <canvas id="overlay"></canvas>
@@ -47,25 +48,25 @@
   <div class="controls">
     <button id="toggle" disabled>Pause</button>
     <button id="restart" class="secondary" disabled>Restart</button>
-    <label>Scene <select id="scene" disabled><option value="base">Cantilever</option><option value="corners">Four corner supports</option><option value="deck">Bridge deck</option><option value="footbridge">Footbridge</option></select></label>
-    <label>Grid <select id="res"><option value="64">128×64×64</option><option value="128">256×128×128</option><option value="192">384×192×192</option><option value="256">512×256×256</option></select></label>
+    <label>Scene <select id="scene" disabled><option value="footbridge">Spline bridge</option></select></label>
+    <label>Grid <select id="res"></select></label>
     <span class="status" id="status"></span>
   </div>
   <div class="note">
-    <p id="loadHelp">Drag an arrow to move the load along one axis, a square to move it in a plane, or the center dot to follow the screen. <span id="deckHelp" hidden>The green arrow adjusts the deck height. The wide load leaves little room for sideways movement.</span></p>
-    <p id="bridgeHelp" hidden>Hover over or tap a white deck point or the orange clearance handle. Drag an arrow along one axis or a square in a plane. Drag the point itself to move across the deck. Click the background to hide the controls.</p>
-    <p>Drag the background to orbit and scroll to zoom.</p>
+    <p id="sceneHelp"></p>
+    <p>Drag an arrow to move along one axis or a square to move in a plane. Drag the background to orbit and scroll to zoom.</p>
     <p>The 512×256×256 grid has 34 million elements and about 100 million unknowns. Allow about 4&nbsp;GB of GPU memory. Select a smaller grid for faster interaction on a smaller GPU.</p>
     <details>
       <summary>How the design updates</summary>
       <p>Like the <a href="./">2D demo</a>, this uses a phase-field model. Material cost and stiffness grow quadratically with the amount of material in a cell. A perimeter penalty discourages fine branches and gives the surface a transition about three cells wide.</p>
-      <p>The solver updates the shape and the estimated deformation together. Each grid passes two questions to the next coarser grid. Where are the forces out of balance? Where would adding or removing material improve the design? The answers guide changes back on the finer grids.</p>
-      <p>During a drag, most work happens on a coarser grid. The structure follows the load while its supports stay fixed. The solver adds changes from the coarse grid to the fine design, preserving details away from the moving surface. When you let go, it returns to the fine grid to refine the joints and surfaces.</p>
+      <p>The solver updates the shape and the estimated deformation together using the full approximation scheme (FAS). Each grid passes two questions to the next coarser grid. Where are the forces out of balance? Where would adding or removing material improve the design? The answers guide changes back on the finer grids.</p>
+      <p>During a drag, most work happens on a coarser grid. A moving joint or deck shifts the previous design while its supports stay fixed. The solver adds changes from the coarse grid to the fine design, preserving details away from the moving surface. When you let go, it returns to the fine grid to refine the joints and surfaces.</p>
+      <p>To estimate the benefit of adding or removing material in a cell, the solver temporarily holds the stresses fixed. This local approximation, or surrogate, saves a full elasticity solve for each trial change.</p>
       <p>On the fine grid, the solver concentrates work near material, loads and highly strained regions. A smooth displacement correction still reaches the entire domain. The page adjusts the number of updates per frame to the measured GPU time.</p>
     </details>
     <p><a href="https://github.com/Janos95/realtime-topopt">Source</a></p>
   </div>
 </main>
-<script type="module" src="./cpp/web/page.js"></script>
+<script type="module" src="./cpp/web/page.js?v=fas"></script>
 </body>
 </html>

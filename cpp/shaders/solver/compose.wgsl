@@ -13,7 +13,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= P.nx || g.y >= P.ny) { return; }
   let row = g.y + g.z * P.ny;
   let v = expand(V[g.x + P.nx * row]);
-  let u = (v + prolong(g, P.cx, P.cy)) * nodeMask(&MASK, g.x, g.y, g.z, P.nx, P.ny);
+  let u = (v + prolong(g, P.cx, P.cy)) * nodeMask(g);
   let w = u * S.scale;
   let stride = (P.nx + 15u) & ~15u;
   let plane = stride * P.ny * P.nz;

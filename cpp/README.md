@@ -68,8 +68,14 @@ solver.setPrimitives(prims, {.ribbonLoad = true, .totalF = 1});               //
 `setPrimitives` can be called every frame. A moving region uncovers the free design it hid.
 The footbridge uses a spline through five points, a clearance box and four footings. Adjacent segments
 share a continuous height profile. The load and the solid ribbon use the same projection onto that profile.
-The rectangular bridge uses `surfacePad`. When its underside passes through a cell, the prescribed
-fraction is solid and the rest is free to grow or lose material.
+On the rectangular bridge, `Load::planeF` represents a uniform deck load and `Load::F` a movable patch.
+With `planeF` present, `surfacePad` spans the whole plane. Moving the patch sideways leaves the
+deck in place. As the deck rises, the underside can pass through a cell, prescribing just the
+solid fraction and leaving the rest free to grow or lose material.
+
+The robot link uses cylinders cut from capsules to prescribe four mounting eyes and a wrist.
+Four patches clamp the rear faces. Moving the wrist also moves the bore and a downward force
+on its lower wall. These are idealized connection conditions for a single load case.
 
 ### One hierarchy for displacement and design
 
@@ -206,6 +212,8 @@ and then reconfigure CMake. Use `1` through `4` for scenes, `G` for grid size, `
 restart, `L` to switch the lighting and `Esc` to quit. Drag the background to orbit and scroll to zoom.
 
 Drag a colored arrow to move the load along one axis or a square to move within its plane.
+The green arrow points down toward the load. On the flat bridge drag the center dot across
+the deck, or drag the green arrow to change its height.
 On the footbridge, hover or click a white spline point or the orange clearance handle to reveal
 that handle's arrows and squares. Drag the point itself to move across the bridge. Click the
 background to hide the handles. The web page uses the same constraints.
@@ -224,12 +232,13 @@ done
 
 | Scene | Gestures |
 | --- | --- |
-| `base` | Lower the load, shorten the span, then use the XY square to pull up and across. |
+| `base` | Lower the robot wrist, shorten the arm, then pull up and across with the XY square. |
 | `corners` | Bring the load toward the viewer, raise it, sweep across the depth and correct the overshoot in the YZ plane. |
-| `deck` | Lower the broad load to about half height, raise it and trim the height in the XY plane. |
+| `deck` | Move the load toward one end, lower the deck and cross to the other pier in the XZ plane. |
 | `footbridge` | Dip and raise the middle of the deck, orbit overhead, bend the outer handles in opposite directions, push the clearance box under the span and inspect from the side. |
 
-The native window and web page both default to 512×256×256 (`--n 256` or `?n=256`).
+The native window and desktop web page default to 512×256×256 (`--n 256` or `?n=256`).
+The web page opens the spline bridge and starts at 256×128×128 on small touchscreens.
 Each frontend reuses a solver across all four scenes. Allow about 4 GB of GPU memory at this size.
 Use `--n 128` or `?n=128` for a 256×128×128 grid.
 The script in `apps/glfw/main.cpp` starts after solver setup. Each gesture picks the on-screen handle and
@@ -270,7 +279,9 @@ captions. `--frame-hashes FILE` with `--k` produces fingerprints without ffmpeg.
 (+ `topopt_web.wasm`), the Emscripten build of `apps/web/main.cpp` and the library. `page.js` keeps the DOM side
 (controls, status, the gizmo and footbridge handles drawn on a 2D overlay); device, solver, renderer and the frame
 scheduler are C++. URL parameters: `?n=`, `?scene=base|corners|deck|footbridge`, `?k=`, `?budget=`, `?maxpix=`,
-`?look=classic`, `?readback=1`, `?orbit=1`.
+`?look=classic`, `?readback=1`, `?orbit=1`. Both demos share the grid selector in `demo/display.js`.
+If a device is lost on first presentation, the page retries once with `?readback=1`, copying the GPU
+image to a regular canvas. Use `?readback=0` to test direct presentation without the retry.
 
 ```sh
 cpp/tools/fetch_deps.sh emscripten

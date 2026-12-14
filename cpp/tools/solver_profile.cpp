@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
       fb.cfg = app::defaultFootbridgeConfig(grid.lx(), grid.lz());
       fb.rebuild(grid.ny);
       solver.setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
-    } else solver.setLoad(sc->load);
+    } else sc->applyLoad(solver, sc->load);
     solver.init();
     app::runUntilReady(gpu, solver);
     std::printf("%s %ux%ux%u, packed nodal vectors %d, %.0f MiB of solver buffers\n", sc->key.c_str(), grid.nx, grid.ny, grid.nz, int(params.packedVectors),

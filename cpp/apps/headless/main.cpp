@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
       topopt::Load ld = sc->load;
       if (a.dragFrom >= 0 && u >= a.dragFrom) {
         const double t = a.dragTo > a.dragFrom ? std::min(1.0, double(u - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0;
-        ld.cy = sc->load.cy + (a.dragCy - sc->load.cy) * t;
+        sc->moveLoad(ld, {ld.cx * a.grid.lx(), std::lerp(ld.cy, a.dragCy, t), ld.cz * a.grid.lz()}, a.grid);
       }
       return ld;
     };
@@ -146,12 +146,12 @@ int main(int argc, char** argv) {
     };
     auto runSession = [&](bool render, const std::function<void(int, double)>& afterFrame) {
       if (sc->footbridge) solver.setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
-      else solver.setLoad(sc->load);
+      else sc->applyLoad(solver, sc->load);
       solver.init();
       app::runUntilReady(gpu, solver);
       for (int u = 0; u < a.updates; u++) {
         const topopt::Load ld = loadAt(u);
-        if (!sc->footbridge && a.dragFrom >= 0 && u >= a.dragFrom && u <= a.dragTo) solver.setLoad(ld);
+        if (!sc->footbridge && a.dragFrom >= 0 && u >= a.dragFrom && u <= a.dragTo) sc->applyLoad(solver, ld);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         if (timer) timer->stamp(enc, 0);
         solver.encodeStep(enc);

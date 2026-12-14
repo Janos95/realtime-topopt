@@ -31,6 +31,17 @@ fn bits(pr: Prim, p: vec2f, y: i32) -> u32 {
   // A sphere is the zero-length capsule (the host repeats a).
   let ab = pr.b.xyz - pr.a.xyz;
   let len2 = dot(ab, ab);
+  // A horizontal capsule or a sphere cuts a single vertical interval.
+  // Solve it once per column, including the bores of the robot link.
+  if (ab.y == 0.0) {
+    let ap = p - pr.a.xz;
+    let t = clamp(dot(ap, ab.xz) / max(len2, 1.e-12), 0.0, 1.0);
+    let d = ap - t * ab.xz;
+    let h2 = pr.a.w * pr.a.w - dot(d, d);
+    if (h2 < 0.0) { return 0u; }
+    let h = sqrt(h2);
+    return span(cut(pr.a.y - h, false), cut(pr.a.y + h, true), y);
+  }
   var word = 0u;
   for (var j = 0; j < min(32, i32(R.ney) - y); j++) {
     let cy = min((f32(y + j) + 0.5) * R.h, 1.0);

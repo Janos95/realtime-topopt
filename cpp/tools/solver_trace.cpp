@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         solver->setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
       } else {
         currentLoad = sc->load;
-        solver->setLoad(currentLoad);
+        sc->applyLoad(*solver, currentLoad);
       }
       solver->init();
       app::runUntilReady(gpu, *solver);
@@ -194,8 +194,9 @@ int main(int argc, char** argv) {
           }
         } else if (a.dragFrom >= 0 && tu + a.k > a.dragFrom && tu <= a.dragTo + a.k - 1) {
           const double t = a.dragTo > a.dragFrom ? std::clamp(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom), 0., 1.) : 1.;
-          currentLoad.cy = sc->load.cy + (a.dragCy - sc->load.cy) * t;
-          solver->setLoad(currentLoad);
+          const auto& ld = sc->load;
+          sc->moveLoad(currentLoad, {ld.cx * grid.lx(), std::lerp(ld.cy, a.dragCy, t), ld.cz * grid.lz()}, grid);
+          sc->applyLoad(*solver, currentLoad);
         }
         Flight& flight = ring[size_t(u % capacity)];
         auto enc = gpu.device.CreateCommandEncoder();

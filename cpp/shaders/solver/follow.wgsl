@@ -8,7 +8,7 @@ struct Grid { nx: u32, ny: u32, nz: u32, floor: u32 }
 @group(0) @binding(9) var<storage, read> low: array<vec4f>;
 #if REGIONS
 #include "solver/inc/region.wgsl"
-@group(0) @binding(4) var<storage, read> region: array<u32>;
+@group(0) @binding(4) var<storage, read> REG: array<u32>;
 @group(0) @binding(5) var<storage, read> saved: array<f32>;
 #endif
 @group(0) @binding(6) var<storage, read_write> next: array<f32>;
@@ -21,7 +21,7 @@ fn node(p: vec3u) -> u32 { return p.x + (G.nx + 1u) * (p.y + (G.ny + 1u) * p.z);
 fn freePhi(p: vec3u) -> f32 {
   let i = cell(p);
 #if REGIONS
-  if (inRegion(&region, p, G.nx, G.ny)) { return saved[i]; }
+  if (inRegion(p, G.nx, G.ny)) { return saved[i]; }
 #endif
   return phi[i];
 }

@@ -42,7 +42,7 @@ struct SolverParams {
   // the load before optimization, even when paused. Use only with a
   // cantilever fixed at x=0 or a pad or ribbon supported at y=0.
   bool followLoad = false;
-  int loadPad = 0;         // thickness in cells of a solid pad at the load patch (0: none)
+  int loadPad = 0;         // solid thickness in cells under the patch, or the whole plane with planeF (0: none)
   bool surfacePad = false; // pad ends at the load elevation, with the space above the plane kept clear
   // material
   double nu = 0.3;                 // Poisson ratio

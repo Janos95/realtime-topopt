@@ -1,14 +1,9 @@
-// Interactive demo: 2048x1024 phase-field topology optimization on a single grid, all on WebGPU.
+// Interactive 2D phase-field topology optimization on a single grid, all on WebGPU.
 import { SingleLevel } from '../src/multilevel.js';
+import { $, qs, gridPicker, noWebGPU, READBACK, retryDisplay } from './display.js';
 
-const qs = new URLSearchParams(location.search);
-const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 512))), NX = 2 * NY; // default 1024x512; ?ny=1024 for 2048x1024 on desktop GPUs
-const $ = id => document.getElementById(id);
-// resolution picker: reloads the page with ?ny= (keeps the other query parameters)
-const resSel = $('res');
-if (![...resSel.options].some(o => +o.value === NY)) resSel.add(new Option(`${NX}×${NY}`, NY));
-resSel.value = String(NY);
-resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('ny', resSel.value); location.search = q.toString(); });
+const NY = Math.max(128, Math.min(2048, Math.round(+qs.get('ny')) || 512)), NX = 2 * NY;
+gridPicker('ny', NY, [256, 512, 1024]);
 const msg = $('msg'), gpuCanvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
 const load = { cx: 0.92, cy: 0.5, w: +$('width').value, F: 1 };
 // detail slider t in [0,1] -> perimeter weight gamma, log scale from 0.05 (coarse) to 0.0002 (fine trusses)
@@ -22,15 +17,14 @@ const MANUAL_K = qs.has('k') ? Math.max(1, Math.min(12, +qs.get('k') || 2)) : nu
 const ADAPT = { upMs: 10.5, dnMs: 12.8, panicMs: 15.0, minK: 1, maxK: 10 };
 let gpuEma = null, adaptCool = 8, adaptWarm = 4, blockedK = Infinity, blockedAtMs = 0;
 // ?readback=1: render offscreen and blit through a 2D canvas (for headless browsers without a GPU swap chain)
-const READBACK = qs.get('readback') === '1';
 let rbTex, rbBuf, rbBusy = false, rbW = 0, rbH = 0;
 
 function fail(text) { msg.textContent = text; msg.style.display = 'grid'; }
 
 async function init() {
-  if (!navigator.gpu) return fail('This demo needs WebGPU (Chrome, Edge or Safari 26+ on a desktop GPU).');
+  if (!navigator.gpu) return noWebGPU();
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) return fail('No WebGPU adapter available.');
+  if (!adapter) return noWebGPU();
   const L = adapter.limits;
   device = await adapter.requestDevice({
     requiredLimits: {
@@ -39,7 +33,10 @@ async function init() {
       maxComputeWorkgroupStorageSize: Math.min(L.maxComputeWorkgroupStorageSize, 32768),
     },
   });
-  device.lost.then(i => fail('GPU device lost: ' + i.message));
+  device.lost.then(i => {
+    if (pipeline && !fps && !frames && retryDisplay()) return;
+    fail('GPU device lost: ' + i.message);
+  });
   const format = READBACK ? 'rgba8unorm' : navigator.gpu.getPreferredCanvasFormat();
   if (READBACK) ctx = gpuCanvas.getContext('2d');
   else { ctx = gpuCanvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }

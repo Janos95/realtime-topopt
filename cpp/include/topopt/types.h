@@ -31,12 +31,13 @@ struct Support {
 };
 
 // A downward patch load: centre (cx, cy, cz), full widths w (x) and wz (z; negative: same length as w in domain
-// units), all normalized; total force F. The end weights interpolate linearly between nodes.
+// units), all normalized. The patch carries F and the plane carries planeF. End weights interpolate between nodes.
 struct Load {
   double cx = 0.5, cy = 0.5, cz = 0.5;
   double w = 0.06;
   double wz = -1;
   double F = 1;
+  double planeF = 0;  // additional force spread uniformly over the horizontal plane at cy
 };
 
 // Orbit camera around `target` (domain units; default: the middle of the domain at height 0.45).

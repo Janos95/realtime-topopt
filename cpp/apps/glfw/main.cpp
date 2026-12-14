@@ -111,9 +111,9 @@ std::vector<Gesture> session(const std::string& scene) {
       {472, 60, z, 184, -90, "cross to far side"},
       {552, 20, yz, -24, 12, "trim depth"}};
   if (scene == "deck") return {
-      {240, 80, y, 5, 164, "lower deck"},
-      {440, 36, y, -3, -92, "raise deck"},
-      {496, 20, xy, 6, 18, "trim height"}};
+      {240, 58, x, 188, 32, "move load towards the end"},
+      {376, 52, y, 0, 97, "lower deck"},
+      {488, 76, xz, -282, -16, "cross to the other pier"}};
   // Try a dip in perspective, then look down to bend the deck in plan and move the box.
   return {
       {240, 56, 12, 10, 52, "lower middle", y},
@@ -474,14 +474,20 @@ struct App {
         const bool on = active == a || (active >= 4 && active - 4 != a);
         if (!on && ax.vis < 0.3) continue;
         const double head = std::min(12 * s, G.size / 3), w = (on ? 0.625 : 0.5) * head, lw = (on ? 4 : 3) * s;
-        const double bx = ax.tipX - ax.ux * head, by = ax.tipY - ax.uy * head;
-        const double sx = G.cx + ax.ux * 10 * s, sy = G.cy + ax.uy * 10 * s;
+        // The vertical handle doubles as the downward force arrow.
+        double sx = G.cx + ax.ux * 10 * s, sy = G.cy + ax.uy * 10 * s;
+        double tx = ax.tipX, ty = ax.tipY, ux = ax.ux, uy = ax.uy;
+        if (!fb && a == 1) {
+          std::swap(sx, tx); std::swap(sy, ty);
+          ux = -ux; uy = -uy;
+        }
+        const double bx = tx - ux * head, by = ty - uy * head;
         Color c = pass == 0 ? Color{1, 1, 1, 0.9f} : axisColors[a];
         if (!on) c.a *= float(ax.vis) * (active >= 4 ? 0.45f : 1);
         const double grow = pass == 0 ? 1.5 * s : 0;
         sh.line(sx, sy, bx, by, lw + 2 * grow, c);
-        sh.tri(ax.tipX + ax.ux * grow * 2, ax.tipY + ax.uy * grow * 2, bx - ax.uy * (w + grow) - ax.ux * grow, by + ax.ux * (w + grow) - ax.uy * grow,
-               bx + ax.uy * (w + grow) - ax.ux * grow, by - ax.ux * (w + grow) - ax.uy * grow, c);
+        sh.tri(tx + ux * grow * 2, ty + uy * grow * 2, bx - uy * (w + grow) - ux * grow, by + ux * (w + grow) - uy * grow,
+               bx + uy * (w + grow) - ux * grow, by - ux * (w + grow) - uy * grow, c);
       }
     }
   }
@@ -521,7 +527,7 @@ struct App {
     drag.lastX = drag.m0x; drag.lastY = drag.m0y;
     const auto hit = pick(drag.m0x, drag.m0y);
     drag.handle = hit.handle; drag.p0 = hit.p;
-    drag.axis = fb && hit.axis == 3 ? 2 : hit.axis;
+    drag.axis = scene->dragAxis(hit.axis);
     selected = fb ? hit.handle : -1;
   }
   void onCursor() {
@@ -539,7 +545,7 @@ struct App {
     } else {
       const V3 p = app::dragPosition(camBasis(), drag.p0, drag.axis, x - drag.m0x, y - drag.m0y);
       if (fb) pendingFB |= fb->move(drag.handle == 100 ? -1 : drag.handle - 10, p, grid);
-      else pendingLoad |= app::moveLoad(load, p, grid);
+      else pendingLoad |= scene->moveLoad(load, p, grid);
     }
   }
   void onScroll(double dy) {
@@ -595,7 +601,7 @@ struct App {
     }
     // Consume edits only after acquiring a frame to show them.
     const bool edited = drag.handle >= 0 || pendingLoad || pendingFB;
-    if (ready && pendingLoad) { solver->setLoad(load); pendingLoad = false; needVolume = true; }
+    if (ready && pendingLoad) { scene->applyLoad(*solver, load); pendingLoad = false; needVolume = true; }
     if (ready && fb && pendingFB) {  // moved handles: the new regions are evaluated at the start of this frame's update
       fb->rebuild(grid.ny);
       solver->setPrimitives(fb->prims, {.ribbonLoad = true, .totalF = fb->cfg.totalF});
@@ -605,7 +611,7 @@ struct App {
     wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
     auto* sample = ready && running && timer ? timer->begin(enc) : nullptr;
     app::encodeUpdates(*solver, enc, kUsed);
-    renderer->setView(cam, load, scene->supports, fb ? fb->viewExtras(activeHandle() == 100) : topopt::ViewExtras{});
+    renderer->setView(cam, load, scene->supports, fb ? fb->viewExtras(activeHandle() == 100) : topopt::ViewExtras{.loadArrows = false});
     // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
     renderer->encodeToStorage(enc, imageView, wgpu::TextureFormat::RGBA8Unorm, kUsed > 0 || needVolume);
     needVolume = false;

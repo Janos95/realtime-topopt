@@ -2,23 +2,19 @@
 // a 2D overlay canvas).
 // The optimizer, the renderer and the frame scheduler are the C++ library in topopt_web.wasm (cpp/apps/web/main.cpp,
 // built by cpp/tools/build_web.sh); every frame shows the optimizer's current iterate.
-import createTopopt from './topopt_web.js';
+import createTopopt from './topopt_web.js?v=fas';
+import { $, qs, gridPicker, noWebGPU, READBACK, retryDisplay } from '../../demo/display.js';
 
-const qs = new URLSearchParams(location.search);
-const $ = id => document.getElementById(id);
-
-// grid: ?n=<nely> gives a 2n x n x n grid (default 512x256x256, about 4 GB of GPU memory).
-const NY = [32, 64, 128, 192, 256].includes(+qs.get('n')) ? +qs.get('n') : 256, NX = 2 * NY, NZ = NY;
-const resSel = $('res');
-resSel.value = String(NY);
-resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); location.search = q.toString(); });
+// The 512×256×256 grid uses about 4 GB. Start smaller on phones.
+const defaultNY = matchMedia('(max-width: 760px) and (pointer: coarse)').matches ? 128 : 256;
+const NY = [32, 64, 128, 192, 256].includes(+qs.get('n')) ? +qs.get('n') : defaultNY, NX = 2 * NY, NZ = NY;
+gridPicker('n', NY, [64, 128, 192, 256]);
 
 // ?k= fixes the updates per frame (fractional values allowed), ?budget= sets the GPU time per frame the scheduler aims
 // for (ms), ?maxpix= caps the internal resolution, ?look=classic selects the flat shading,
 // ?readback=1 draws through a 2D canvas (headless browsers without a GPU swap chain), ?orbit=1 orbits until the first drag
 const MANUAL_K = qs.has('k') ? Math.max(0.1, Math.min(16, +qs.get('k') || 1)) : -1;
 const TARGET_MS = +qs.get('budget'), MAXPIX = +(qs.get('maxpix') || 1.0e6);
-const READBACK = qs.get('readback') === '1';
 
 const msg = $('msg'), canvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
 let M = null, SCENES = [], sceneIndex = 0, statusPtr = 0;
@@ -38,19 +34,24 @@ function pushCamera() {
 const refreshFB = () => { fb = JSON.parse(M.UTF8ToString(M._tp_fb_json())); };
 
 async function init() {
-  if (!navigator.gpu) return fail('This demo needs WebGPU (Chrome, Edge or Safari 26+ on a desktop GPU).');
-  M = await createTopopt();
+  if (!navigator.gpu) return noWebGPU();
+  M = await createTopopt({ locateFile: (name, base) => base + name + '?v=fas' });
   SCENES = JSON.parse(M.UTF8ToString(M._tp_scenes_json()));
   sceneSel.replaceChildren(...SCENES.map(s => new Option(s.name, s.key)));
-  sceneIndex = Math.max(0, SCENES.findIndex(s => s.key === qs.get('scene')));
+  sceneIndex = SCENES.findIndex(s => s.key === qs.get('scene'));
+  if (sceneIndex < 0) sceneIndex = SCENES.findIndex(s => s.footbridge);
   sceneSel.value = SCENES[sceneIndex].key;
   statusPtr = M._malloc(17 * 8);
   if (READBACK) ctx2d = canvas.getContext('2d');
   M.tpPixels = (px, w, h) => { if (ctx2d && w === canvas.width && h === canvas.height) ctx2d.putImageData(new ImageData(new Uint8ClampedArray(px), w, h), 0, 0); };
   M.tpEvent = (kind, text) => {
     if (kind === 'message') { msg.textContent = text; msg.style.display = 'grid'; }
+    else if (kind === 'unavailable') noWebGPU();
     else if (kind === 'error') fail(text);
-    else if (kind === 'lost') fail('GPU device lost: ' + text + (NY >= 192 ? ' Try a smaller grid from the Grid selector.' : ''));
+    else if (kind === 'lost') {
+      if (!busy && !readStatus().fps && retryDisplay()) return;
+      fail('GPU device lost: ' + text + (NY >= 192 ? ' Try a smaller grid from the Grid selector.' : ''));
+    }
     else if (kind === 'gpuerror') {
       console.error('GPU error:', text);
       if (busy && !failed) fail(`Could not allocate the ${NX}×${NY}×${NZ} grid on this GPU. Try a smaller grid from the Grid selector.`);
@@ -75,9 +76,12 @@ function startScene(i) {
   busy = sceneSel.disabled = true;
   sceneIndex = i;
   const sc = SCENES[i];
-  $('loadHelp').hidden = sc.footbridge;
-  $('deckHelp').hidden = sc.key !== 'deck';
-  $('bridgeHelp').hidden = !sc.footbridge;
+  $('sceneHelp').textContent = {
+    footbridge: 'Drag a white point to bend the deck. Slide the orange box under the bridge to leave room for a boat.',
+    deck: 'Drag the center dot over a pier and back to the middle. Use the green arrow to raise or lower the deck.',
+    base: 'The four mounts on the left are fixed. Drag the wrist to change the reach of the arm. The green arrow shows the force on the pin.',
+    corners: 'Pull the load towards a corner and watch the diagonal braces change.',
+  }[sc.key];
   resetPointer();
   selected = -1;
   load = sc.footbridge ? null : { ...sc.load };
@@ -269,10 +273,13 @@ function drawControls(g, G, B) {
     const on = active === a.index || (active >= 4 && active - 4 !== a.index);
     if (!on && a.vis < 0.3) continue;
     g.globalAlpha = on ? 1 : a.vis * (active >= 4 ? 0.45 : 1);
-    const { ux, uy } = a, len = Math.min(12 * s, G.size / 3), base = [a.tip[0] - ux * len, a.tip[1] - uy * len];
-    const w = (on ? 0.625 : 0.5) * len, shaft = () => { g.beginPath(); g.moveTo(G.c[0] + ux * 10 * s, G.c[1] + uy * 10 * s); g.lineTo(base[0], base[1]); };
-    const head = () => { g.beginPath(); g.moveTo(a.tip[0], a.tip[1]); g.lineTo(base[0] - uy * w, base[1] + ux * w); g.lineTo(base[0] + uy * w, base[1] - ux * w); g.closePath(); };
-    // white outline first so the handles stay readable over the red load arrows and the gray structure
+    // On a patch load the green handle points down at the load.
+    const { ux, uy } = a, inner = [G.c[0] + ux * 10 * s, G.c[1] + uy * 10 * s];
+    const force = load && a.index === 1;
+    const [tip, tail] = force ? [inner, a.tip] : [a.tip, inner];
+    const len = Math.min(12 * s, G.size / 3) * (force ? -1 : 1), base = [tip[0] - ux * len, tip[1] - uy * len];
+    const w = (on ? 0.625 : 0.5) * len, shaft = () => { g.beginPath(); g.moveTo(...tail); g.lineTo(...base); };
+    const head = () => { g.beginPath(); g.moveTo(...tip); g.lineTo(base[0] - uy * w, base[1] + ux * w); g.lineTo(base[0] + uy * w, base[1] - ux * w); g.closePath(); };
     g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = (on ? 7 : 6) * s; shaft(); g.stroke(); head(); g.stroke();
     g.strokeStyle = g.fillStyle = a.color; g.lineWidth = (on ? 4 : 3) * s; shaft(); g.stroke(); head(); g.fill();
     g.font = '600 11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -292,7 +299,7 @@ function drawGizmo() {
   const G = gizmoGeom(B);
   if (!G) return;
   drawControls(g, G, B);
-  const active = (drag || hover)?.axis === 3;
+  const active = (drag || hover)?.handle === 3;
   g.beginPath(); g.arc(G.c[0], G.c[1], active ? 10 : 8, 0, 2 * Math.PI);
   g.fillStyle = active ? '#ffffff' : 'rgba(255,255,255,0.92)'; g.fill();
   g.lineWidth = 2; g.strokeStyle = '#1d1d1f'; g.stroke();
@@ -319,7 +326,7 @@ overlay.addEventListener('pointerdown', e => {
   const r = overlay.getBoundingClientRect(), hit = pick(e, r);
   overlay.setPointerCapture(e.pointerId);
   selected = fb && hit ? hit.handle : -1;
-  drag = { id: e.pointerId, handle: hit?.handle ?? null, p0: hit?.p, axis: fb && hit?.axis === 3 ? 2 : hit?.axis,
+  drag = { id: e.pointerId, handle: hit?.handle ?? null, p0: hit?.p, axis: hit?.axis,
     x: e.clientX, y: e.clientY, w: r.width, h: r.height };
   overlay.style.cursor = 'grabbing';
   overlayDirty = true;

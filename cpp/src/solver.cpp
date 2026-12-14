@@ -61,6 +61,7 @@ struct Level {
 struct Box {
   uint32_t x0, x1, y0, y1, z0, z1;
   float bottom, top;  // coverage of the first and last layers of a surface pad
+  bool operator==(const Box&) const = default;
 };
 
 uint32_t ceilDiv(uint64_t a, uint64_t b) { return uint32_t((a + b - 1) / b); }
@@ -140,7 +141,7 @@ struct Field {
   // scene, load, pad
   Load load;
   struct Patch {
-    float x0, y0, z0, fy, x1, y1, z1, pad = 0;
+    float x0, y0, z0, fy, x1, y1, z1, planeFy;
     bool operator==(const Patch&) const = default;
   };
   std::optional<Patch> patch;
@@ -355,7 +356,7 @@ struct Field {
     auto axis = [&](double c, double w, uint32_t n) {
       w = std::max(0., w);
       auto bound = [&](double x) {
-        return float(std::clamp(useLoadPad() ? std::round(x) : x, 0., double(n)));
+        return float(std::clamp(useLoadPad() && !ld.planeF ? std::round(x) : x, 0., double(n)));
       };
       return std::pair{bound(c * n - w / 2), bound(c * n + w / 2)};
     };
@@ -364,7 +365,8 @@ struct Field {
     double y = std::clamp(ld.cy * g.ny, 0., double(g.ny));
     if (useLoadPad() && !o.surfacePad) y = std::round(y);
     const float fy = float(-ld.F / ((x1 - x0 + 1) * (z1 - z0 + 1)));
-    const Patch next{x0, float(y), z0, fy, x1, float(y), z1};
+    const float planeFy = float(-ld.planeF / ((g.nx + 1) * (g.nz + 1)));
+    const Patch next{x0, float(y), z0, fy, x1, float(y), z1, planeFy};
     if (patch == next) return false;
     queue.WriteBuffer(loadU, 0, &next, sizeof next);
     patch = next;
@@ -377,10 +379,11 @@ struct Field {
   void updateLoadPad() {
     const int64_t pad = o.loadPad;
     const int64_t nelx = g.nx, nely = g.ny, nelz = g.nz, iy = int64_t(patch->y0);
-    const int64_t x0 = std::min(int64_t(patch->x0), nelx - 1);
-    const int64_t x1 = std::clamp(int64_t(patch->x1) - 1, x0, nelx - 1);
-    const int64_t z0 = std::min(int64_t(patch->z0), nelz - 1);
-    const int64_t z1 = std::clamp(int64_t(patch->z1) - 1, z0, nelz - 1);
+    // The pad spans the loaded area, including any distributed deck load.
+    const int64_t x0 = load.planeF ? 0 : std::min(int64_t(patch->x0), nelx - 1);
+    const int64_t x1 = load.planeF ? nelx - 1 : std::clamp(int64_t(patch->x1) - 1, x0, nelx - 1);
+    const int64_t z0 = load.planeF ? 0 : std::min(int64_t(patch->z0), nelz - 1);
+    const int64_t z1 = load.planeF ? nelz - 1 : std::clamp(int64_t(patch->z1) - 1, z0, nelz - 1);
     int64_t y0, y1;
     if (o.surfacePad) {
       // The slab may have a partially filled cell on each face.
@@ -401,6 +404,7 @@ struct Field {
   // Growing the pad can require distinct buffers for the two operations.
   void movePad(Ops& out, Ops& beforeWarp) {
     const auto next = useRegions ? std::nullopt : padBox;
+    if (next == padPrev) return;
     const auto before = padSave;
     const uint32_t pad = uint32_t(std::max(1, o.loadPad));
     const uint64_t cap = uint64_t(g.nx) * g.nz * (pad + o.surfacePad);
@@ -794,7 +798,10 @@ struct Field {
     Profile p(g.nx + 1);
     if (!useRibbonLoad) {
       const float y = padBox && !o.surfacePad ? float(padBox->y0) : float(load.cy * n);
-      std::fill(p.begin(), p.end(), std::array<float, 3>{y, float(load.cz * g.nz), float(load.cx * g.nx)});
+      // Moving a load across a slab leaves the slab itself in place.
+      const float z = useLoadPad() ? 0 : float(load.cz * g.nz);
+      const float x = useLoadPad() ? 0 : float(load.cx * g.nx);
+      std::fill(p.begin(), p.end(), std::array<float, 3>{y, z, x});
     } else {
       for (const auto& r : lastPrims) {
         if (r.kind != Primitive::Kind::Ribbon || !(r.flags & Primitive::kLoaded) || r.b[0] <= r.a[0]) continue;
@@ -824,9 +831,9 @@ struct Field {
       const float start = std::max(1.f, float((load.cx - load.w / 2) * g.nx));
       for (uint32_t x = 0; x <= g.nx; x++) {
         const float w = floor ? 1.f : std::min(1.f, x / start);
-        const float dx = floor ? 0 : previous[x][2] - now[x][2];
+        const float dx = previous[x][2] - now[x][2];
         const float dy = previous[x][0] - now[x][0];
-        const float dz = floor && !useRibbonLoad ? 0 : previous[x][1] - now[x][1];
+        const float dz = previous[x][1] - now[x][1];
         shift[x] = {dx * w, dy * w, dz * w, now[x][0]};
       }
       const auto bytes = shift.size() * sizeof(shift[0]);
@@ -981,9 +988,10 @@ struct Solver::Impl {
     // mask or force magnitude may change without a translation.
     const auto& f = fine();
     const float cells = distance > 0 ? float(distance) : float(std::max(4, f.o.coarseOnMove));
-    // Use the same decaying distance for the visit length and
-    // the step size. An eased release should not erase all motion.
-    travel = (depth ? 0.875 * travel : 0) + cells;
+    // A handle can move both a prescribed region and its load. Within
+    // one update keep the larger excursion, and decay only once.
+    if (iter == lastMove && travel >= cells) return;
+    travel = (depth && iter != lastMove ? 0.875 * travel : 0) + cells;
     lastMove = iter;
     fields[target()].resetMotion(std::min(0.35f, float(travel / 64)));
   }

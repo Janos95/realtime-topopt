@@ -383,6 +383,49 @@ dump stronger
     ff = diagnostics("ribbonForce").ff
     assert ff > 0 and isclose(diagnostics("stronger").ff, 6.25*ff, rel_tol=2e-6)
 
+    # The wrist and its pin load translate together by two cells.
+    # Applying the second part of the edit must not count the motion twice.
+    session("""grid 64 32 32
+param coarseStart 20
+param coarseOnMove 16
+support 0 0 0 0 1 1
+load 0.75 0.5 0.5 0.0625 0.25 1
+prim 3 1 1.5 0.5 0.34375 1.5 0.5 0.65625 0.125 0 0 0 0
+setprims 0 1
+init
+steps 1
+prim 3 1 1.5 0.5625 0.34375 1.5 0.5625 0.65625 0.125 0 0 0 0
+setprims 0 1
+dump wrist
+load 0.75 0.5625 0.5 0.0625 0.25 1
+dump wristLoad
+""")
+    assert diagnostics("wrist").relaxation == diagnostics("wristLoad").relaxation > 0
+
+    # Moving a load half a cell across the deck splits the forces on
+    # its two edges. Neither the slab nor the design below should move.
+    trace = session("""grid 64 32 32
+param loadPad 2
+param surfacePad 1
+param followLoad 1
+param designStep 0
+support 0 0 0 1 0 1
+load 0.25 0.75 0.5 0.125 0.25 0.47 0.53
+init
+steps 1
+dump truck
+load 0.2578125 0.75 0.5 0.125 0.25 0.47 0.53
+trace
+dump halfCell
+""")
+    u = field("truck.phi")
+    assert u.count(1) == 2*64*32 and u == field("halfCell.phi")
+    assert "follow" not in trace, "a lateral load edit warped the deck"
+    uniform = (0.53**2 + 2*0.47*0.53) / (65*33)
+    for label, width in [("truck", 9), ("halfCell", 8.5)]:
+        norm = uniform + (0.47/81)**2 * width * 9
+        assert isclose(diagnostics(label).ff, norm, rel_tol=2e-6)
+
     # A point between eight nodes should be exactly a trilinear combination
     # of their loads. Check both the norm and the work using the returned u.
     session("""grid 32 16 16

@@ -21,12 +21,22 @@ struct Scene {
   double volPenalty = 36;
   double deckThickness = 0; // depth below a load on the upper surface, in domain units
   topopt::Camera cam;       // start view
+
+  // A centre grab slides a spline point sideways or a load over the deck.
+  // The other scenes follow the pointer in the view plane.
+  int dragAxis(int axis) const {
+    if (axis != 3) return axis;
+    return footbridge ? 2 : (deckThickness > 0 ? 5 : 3);
+  }
+  bool moveLoad(topopt::Load& ld, const Vec3& point, const topopt::Grid& grid) const;
+  void applyLoad(topopt::Solver& solver, topopt::Load ld) const;
 };
 
-inline std::vector<topopt::Support> corners4(std::array<double, 6> (*f)(bool, bool)) {
-  std::vector<topopt::Support> v;
-  for (int k = 0; k < 4; k++) v.push_back({f(k >> 1, k & 1)});
-  return v;
+inline std::vector<topopt::Support> wallMounts(double bottom, double height, double depth) {
+  std::vector<topopt::Support> mounts;
+  for (double y : {bottom, 1 - bottom - height})
+    for (double z : {0., 1 - depth}) mounts.push_back({{0, y, z, 0, y + height, z + depth}});
+  return mounts;
 }
 
 // Scenes for a domain of Lx x 1 x Lz (2 x 1 x 1 for the 2n x n x n grids).
@@ -35,17 +45,17 @@ inline const std::vector<Scene>& scenes(double Lx = 2, double Lz = 1) {
   static double forLx = 0, forLz = 0;
   if (!all.empty() && forLx == Lx && forLz == Lz) return all;
   forLx = Lx; forLz = Lz;
-  auto cam = [](double el, double dist) { topopt::Camera c; c.az = 0.75; c.el = el; c.dist = dist; c.fov = 32; return c; };
+  auto cam = [](double az, double el, double dist) { topopt::Camera c; c.az = az; c.el = el; c.dist = dist; c.fov = 32; return c; };
   const FootbridgeConfig fb = defaultFootbridgeConfig(Lx, Lz);
   all = {
-      {"base", "Cantilever", false, {{{0, 0, 0, 0, 1, 1}}}, {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.43, 36, 0, cam(0.36, 3.1)},
-      {"corners", "Four corner supports", false,
-       corners4([](bool a, bool b) { return std::array<double, 6>{0, a ? 0.82 : 0, b ? 0.82 : 0, 0, a ? 1 : 0.18, b ? 1 : 0.18}; }),
-       {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.18, 36, 0, cam(0.36, 3.1)},
+      {"base", "Robot link", false, wallMounts(0.09, 0.16, 0.145),
+       {0.90, 0.54, 0.5, 0.048, 0.26, 1}, 0.24, 56, 0, cam(0.53, 0.24, 2.94)},
+      {"corners", "Four supports", false, wallMounts(0, 0.18, 0.18),
+       {0.90, 0.54, 0.5, 0.075, 0.25, 1}, 0.22, 60, 0, cam(0.71, 0.31, 3.05)},
       {"deck", "Bridge deck", false,
-       corners4([](bool a, bool b) { return std::array<double, 6>{a ? 0.95 : 0, 0, b ? 0.9 : 0, a ? 1 : 0.05, 0, b ? 1 : 0.1}; }),
-       {0.5, 1, 0.5, 0.96, 0.96, 1}, 0.14, 36, 1.0 / 64, cam(0.30, 3.8)},
-      {"footbridge", "Footbridge", true, fb.supports, {}, fb.gamma, fb.volPenalty, 0, fb.cam},
+       {{{0.124, 0, 0.408, 0.216, 0, 0.592}}, {{0.784, 0, 0.408, 0.876, 0, 0.592}}},
+       {0.5, 0.91, 0.5, 0.16, 0.32, 0.51, 0.49}, 0.13, 50, 1.0 / 64, cam(0.57, 0.28, 3.35)},
+      {"footbridge", "Spline bridge", true, fb.supports, {}, fb.gamma, fb.volPenalty, 0, fb.cam},
   };
   return all;
 }
@@ -55,16 +65,44 @@ inline const Scene* findScene(const std::string& key) {
   return nullptr;
 }
 
-// Keep the whole force patch inside the design domain, also on deep sweeps.
-inline bool moveLoad(topopt::Load& load, const Vec3& point, const topopt::Grid& grid) {
-  const double rx = load.w / 2;
-  const double rz = load.wz < 0 ? rx * grid.lx() / grid.lz() : load.wz / 2;
-  const double x = std::clamp(point[0] / grid.lx(), rx, 1 - rx);
-  const double y = std::clamp(point[1], 0.02, 1.0);
+// The robot's handle is the centre of its wrist. Leave room for the bearing
+// at the free end and enough travel to reach past the fixed mounting eyes.
+inline bool Scene::moveLoad(topopt::Load& ld, const Vec3& point, const topopt::Grid& grid) const {
+  const bool arm = key == "base";
+  const double rx = arm ? 0.08 : ld.w / 2;
+  const double rz = arm ? 0.15 : (ld.wz < 0 ? rx * grid.lx() / grid.lz() : ld.wz / 2);
+  const double x = std::clamp(point[0] / grid.lx(), arm ? 0.31 : rx, 1 - rx);
+  const double y = std::clamp(point[1], arm ? 0.16 : 0.02, arm ? 0.84 : 1.0);
   const double z = std::clamp(point[2] / grid.lz(), rz, 1 - rz);
-  if (load.cx == x && load.cy == y && load.cz == z) return false;
-  load.cx = x; load.cy = y; load.cz = z;
+  if (ld.cx == x && ld.cy == y && ld.cz == z) return false;
+  ld.cx = x; ld.cy = y; ld.cz = z;
   return true;
+}
+
+inline void Scene::applyLoad(topopt::Solver& solver, topopt::Load ld) const {
+  if (key == "base") {
+    using P = topopt::Primitive;
+    using enum P::Kind;
+    using enum P::Role;
+    const auto g = solver.grid();
+    const double x = ld.cx * g.lx(), y = ld.cy, z = ld.cz * g.lz(), depth = g.lz();
+    const double half = (ld.wz / 2 + 0.012) * depth;
+    // Cut the fork and the two flat faces of the wrist from round stock.
+    // Through bores stay open even when a new brace grows across the pin.
+    const P parts[] = {
+        {Capsule, Solid, {0.12, 0.17, 0}, {0.12, 0.17, depth}, 0.15},
+        {Capsule, Solid, {0.12, 0.83, 0}, {0.12, 0.83, depth}, 0.15},
+        {Box, Void, {0, 0, 0.175 * depth}, {0.30, 1, 0.825 * depth}},
+        {Capsule, Void, {0.12, 0.17, 0}, {0.12, 0.17, depth}, 0.085},
+        {Capsule, Void, {0.12, 0.83, 0}, {0.12, 0.83, depth}, 0.085},
+        {Capsule, Solid, {x, y, z - half}, {x, y, z + half}, 0.156},
+        {Box, Void, {x - 0.166, y - 0.166, 0}, {g.lx(), y + 0.166, z - half}},
+        {Box, Void, {x - 0.166, y - 0.166, z + half}, {g.lx(), y + 0.166, depth}},
+        {Capsule, Void, {x, y, 0}, {x, y, depth}, 0.085}};
+    solver.setPrimitives(parts, {.ribbonLoad = false});
+    ld.cy -= 0.11;  // downward load on the lower wall of the wrist
+  }
+  solver.setLoad(ld);
 }
 
 // Frontends can override these defaults before starting a scene.
@@ -153,7 +191,7 @@ inline void startScene(topopt::Solver& solver, const Scene& scene, topopt::Load&
   } else {
     fb.reset();
     solver.clearRegions();
-    solver.setLoad(load);
+    scene.applyLoad(solver, load);
   }
   solver.init();
 }

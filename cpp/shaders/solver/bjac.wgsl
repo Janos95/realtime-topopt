@@ -45,8 +45,8 @@ fn design(q: vec3u, j: u32, x: f32, r: f32, b: f32, dlo: mat4x3f, dhi: mat4x3f, 
   for (var a = 0u; a < 4u; a++) {
     let k = j + (a & 1u) + P.nx * (a >> 1u);
     let l = k + P.nx * P.ny;
-    lo0[a] = read3(&MODEL, k, count());
-    hi0[a] = read3(&MODEL, l, count());
+    lo0[a] = model3(k);
+    hi0[a] = model3(l);
   }
   // For two equilibria the compliance difference is
   // -sum((E1-E0) u0' k u1). Add just the change in work u0' k du
@@ -124,9 +124,10 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
         let ox = bx + i32(lx - 1u); let oy = by + i32(ly - 1u);
         if (ox < i32(P.nx) && oy < i32(P.ny)) {
           let a = gather(lidx, f.lo[0] + p[0]);
-          let i = (u32(ez) * P.ny + u32(oy)) * P.nx + u32(ox);
-          let m = nodeMask(&MASK, u32(ox), u32(oy), u32(ez), P.nx, P.ny);
-          let rhs = read3(&MODEL, i + 3u * count(), count());
+          let node = vec3u(vec3i(ox, oy, ez));
+          let i = (node.z * P.ny + node.y) * P.nx + node.x;
+          let m = nodeMask(node);
+          let rhs = model3(i + 3u * count());
           let delta = P.omega * jacobi(lidx, curE, prevE, rhs - a, m);
           let u_new = (u[0] + delta) * m;
 #if INERTIA

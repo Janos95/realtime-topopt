@@ -2,29 +2,34 @@
 
 ![Footbridge: dragging the deck's spline and the clearance box while the structure re-forms](media/footbridge.gif)
 
-Topology optimization you can interact with: move the load, bend the deck or push an obstacle into the way, and the
-structure re-forms while you watch. Everything runs on the GPU through WebGPU.
+Drag a bridge deck or a robot wrist and watch the braces split, merge and disappear.
+[Try 3D and 2D in the interactive post](https://janosmeny.com/blog/realtime-topology-optimization/).
+Both solvers run in your browser on WebGPU.
 
-- **3D:** https://janosmeny.com/realtime-topopt/3d.html, a 512×256×256 grid (34M elements, 100M unknowns) at
-  about 57 fps on an RTX 4070 Ti SUPER. Smaller grids can be picked on the page.
-- **2D:** https://janosmeny.com/realtime-topopt/, a 2048×1024 grid.
+- The [standalone 3D demo](https://janosmeny.com/realtime-topopt/3d.html) opens on the spline bridge.
+  Try the [robot link](https://janosmeny.com/realtime-topopt/3d.html?scene=base),
+  [four supports](https://janosmeny.com/realtime-topopt/3d.html?scene=corners) or
+  [bridge deck](https://janosmeny.com/realtime-topopt/3d.html?scene=deck) from the scene menu.
+  The default desktop grid is 512×256×256 (34 million elements).
+- The [standalone 2D demo](https://janosmeny.com/realtime-topopt/) opens at 1024×512.
 
 ## How it works
 
-- **Model:** a phase field: compliance plus material cost plus a Modica–Mortola
-  perimeter, with linear elasticity on a regular grid of Q1 elements.
-- **One update:** one multigrid-preconditioned CG step for the displacement, then a majorize–minimize design step on
-  an upper bound of the compliance that needs no extra solve. It runs entirely on the GPU, with no readbacks.
-- **Speed:**
-  - A run starts on a half-resolution grid, and the optimizer returns to it while you drag.
-  - On the full grid, calm updates touch only the region around the material.
-- **Rendering:** the phase field is ray-marched directly as a volume, with no mesh extraction.
+- A **phase field** describes the material on a regular grid of Q1 elements. The objective combines
+  compliance, material cost and a Modica–Mortola perimeter penalty.
+- **3D** uses the full approximation scheme (FAS) to update displacement and design together.
+  During drags the solver reuses the previous shape and does most work at half resolution.
+  It adds the coarse correction to the detailed field and refines it on the full grid.
+- Both solvers estimate the cost of material changes by holding stresses fixed.
+  In 3D this surrogate guides a local Newton step. In **2D** the solver compares four step lengths
+  on the surrogate after a multigrid-preconditioned conjugate gradient update.
+- The **3D renderer** ray-marches the phase field directly as a volume.
   - Each cell's opacity grows with its phase value.
   - Empty bricks are skipped.
   - Soft shadows and ambient occlusion are cone-traced through a mip pyramid of the volume's transmittance.
   - The material is shaded with a GGX model, lit on a floor, and tone-mapped with AgX.
 
-The 3D page describes the details, and [cpp/README.md](cpp/README.md) documents the library.
+See [cpp/README.md](cpp/README.md) for details of the coupled solver and the library.
 
 Further reading: P. Penzler, M. Rumpf and B. Wirth, *A phase-field model for compliance shape optimization in
 nonlinear elasticity*, ESAIM: COCV 18 (2012).

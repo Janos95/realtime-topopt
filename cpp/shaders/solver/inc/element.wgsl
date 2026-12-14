@@ -3,6 +3,12 @@ const C0_BLK:  f32 = ${C0_BLK};
 
 struct Element { lo: mat4x3f, hi: mat4x3f };
 
+#if !TOP
+fn model3(i: u32) -> vec3f {
+  return vec3f(MODEL[i], MODEL[i + count()], MODEL[i + 2u * count()]);
+}
+#endif
+
 // Symmetric 2D Hadamard transform. Applying it to the two faces
 // maps nodal values to the constant, x, y and xy modes and back.
 fn face(a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> mat4x3f {

@@ -20,7 +20,7 @@ fn partial(j: u32, v: vec4f) {
 #else
 @group(0) @binding(2) var<storage, read> MODEL: array<f32>;
 #endif
-@group(0) @binding(4) var<storage, read> MASKF: array<u32>;
+@group(0) @binding(4) var<storage, read> MASK: array<u32>;
 @group(0) @binding(6) var<storage, read_write> COARSE: array<f32>;
 @group(0) @binding(16) var<uniform> S: Scalars;
 #if SPARSE
@@ -64,7 +64,7 @@ fn loadNode(q: vec3i) -> vec3f {
   u += prolong(g, P.cx, P.cy);
   return u;
 #else
-  return read3(&MODEL, g.x + P.nx * (g.y + P.ny * g.z), count());
+  return model3(g.x + P.nx * (g.y + P.ny * g.z));
 #endif
 }
 
@@ -199,7 +199,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       var rf = vec3f(0.0);
       if (lx > 0u && ly > 0u && all(q < vec3u(P.nx, P.ny, P.nz))) {
         let a = gather(lidx, f.lo[0] + p[0]);
-        let m = nodeMask(&MASKF, q.x, q.y, q.z, P.nx, P.ny);
+        let m = nodeMask(q);
         if (((ex | ey | ez) & 1) == 0) {
           let c = q / 2u;
           write3(c.x + P.cx * (c.y + P.cy * c.z), u[0]);
@@ -224,7 +224,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 #endif
 #else
         let j = q.x + P.nx * (q.y + P.ny * q.z);
-        rf = (read3(&MODEL, j + 3u * count(), count()) - a) * m;
+        rf = (model3(j + 3u * count()) - a) * m;
 #endif
       }
       // Reuse the layer buffer for restriction.

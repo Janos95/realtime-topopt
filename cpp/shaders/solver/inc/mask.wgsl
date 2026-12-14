@@ -26,7 +26,7 @@ fn inPad(ex: u32, ey: u32, ez: u32) -> bool {
 #if MASK == 1
   return (PAD.top > 0.0 && ey > PAD.y1) || (insidePad(ex, ey, ez) && !underside(ey));
 #elif MASK == 2
-  return inRegion(&REG, vec3u(ex, ey, ez), P.nex, P.ney);
+  return inRegion(vec3u(ex, ey, ez), P.nex, P.ney);
 #else
   return false;
 #endif

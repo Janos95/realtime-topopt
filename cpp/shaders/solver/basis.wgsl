@@ -21,7 +21,7 @@ fn parent(i: u32) -> vec3f { return BASE[i].xyz; }
 @compute @workgroup_size(32, 4)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= P.nx || g.y >= P.ny) { return; }
-  let m = nodeMask(&MASK, g.x, g.y, g.z, P.nx, P.ny);
+  let m = nodeMask(g);
   let f = 2u * (g.x + (g.y + g.z * P.nyF) * P.nxF);
   let i = g.x + (g.y + g.z * P.ny) * P.nx;
   let h = expand(FINE[f]);

@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-// event to the page: kind = "ready" | "message" | "error" | "gpuerror" | "lost"
+// event to the page: kind = "device" | "ready" | "message" | "unavailable" | "error" | "gpuerror" | "lost"
 EM_JS(void, tp_event, (const char* kind, const char* text), {
   if (Module.tpEvent) Module.tpEvent(UTF8ToString(kind), UTF8ToString(text));
 });
@@ -156,7 +156,7 @@ void frame(double now, bool dragging) {
   }
   uint32_t kUsed = a.sched.beginFrame(a.running, dragging || a.pendingLoad || hasPendingFB);
   if (a.pendingLoad) {
-    a.solver->setLoad(a.load);
+    a.scene->applyLoad(*a.solver, a.load);
     a.pendingLoad = false; a.viewDirty = true; a.needVolume = true;
   }
   // Both kinds of edit can change the resolution of the next update.
@@ -168,7 +168,7 @@ void frame(double now, bool dragging) {
   auto* sample = a.running && a.timer ? a.timer->begin(enc) : nullptr;
   app::encodeUpdates(*a.solver, enc, kUsed);
   a.encoded += kUsed;
-  a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
+  a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{.loadArrows = false});
   // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
   const bool volume = kUsed > 0 || a.needVolume;
   if (a.readback) {
@@ -237,7 +237,7 @@ EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int clas
   wgpu::RequestAdapterOptions ao;
   ao.powerPreference = wgpu::PowerPreference::HighPerformance;
   A->instance.RequestAdapter(&ao, wgpu::CallbackMode::AllowSpontaneous, [](wgpu::RequestAdapterStatus s, wgpu::Adapter adapter, wgpu::StringView) {
-    if (s != wgpu::RequestAdapterStatus::Success || !adapter) return fail("No WebGPU adapter available.");
+    if (s != wgpu::RequestAdapterStatus::Success || !adapter) return tp_event("unavailable", "");
     A->adapter = adapter;
     static std::vector<wgpu::FeatureName> features;
     features.clear();
@@ -291,7 +291,7 @@ EMSCRIPTEN_KEEPALIVE const double* tp_pick_drag(double w, double h, double x, do
   const auto hit = app::pickDrag(topopt::Projection(A->cam, w, h), p, A->fb ? &A->fb->cfg : nullptr, selected, x, y, 1, touch);
   if (hit.handle < 0) return nullptr;
   static double result[5];
-  result[0] = hit.handle; result[1] = hit.axis;
+  result[0] = hit.handle; result[1] = A->scene->dragAxis(hit.axis);
   std::copy(hit.p.begin(), hit.p.end(), result + 2);
   return result;
 }
@@ -299,7 +299,7 @@ EMSCRIPTEN_KEEPALIVE const double* tp_drag_position(double w, double h, double x
   static app::Vec3 p;
   p = app::dragPosition(topopt::Projection(A->cam, w, h), {x, y, z}, axis, dx, dy);
   if (!A->fb) {
-    A->pendingLoad |= app::moveLoad(A->load, p, A->grid);
+    A->pendingLoad |= A->scene->moveLoad(A->load, p, A->grid);
     p = {A->load.cx, A->load.cy, A->load.cz};
   }
   return p.data();

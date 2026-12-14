@@ -3,7 +3,7 @@
 // case.txt, one command per line, executed in order:
 //   grid nx ny nz            (first)                 param <name> <value>     (SolverParams field)
 //   prim ... / setprims ribbonLoad totalF            prescribed regions (see below), also to move them later
-//   support x0 y0 z0 x1 y1 z1                        load cx cy cz w wz F     (wz < 0: not set; also moves the load later)
+//   support x0 y0 z0 x1 y1 z1                        load cx cy cz w wz F [planeF] (wz < 0: not set; also moves the load later)
 //   init                                             steps n
 //   trace            run one step, print its kernels
 //   controls         apply edits while paused
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         supports.push_back(sp);
       } else if (cmd == "load") {
         topopt::Load ld;
-        s >> ld.cx >> ld.cy >> ld.cz >> ld.w >> ld.wz >> ld.F;
+        s >> ld.cx >> ld.cy >> ld.cz >> ld.w >> ld.wz >> ld.F >> ld.planeF;
         need().setLoad(ld);
       } else if (cmd == "prim") {  // kind role ax ay az bx by bz r t flags headroom headroomWidthFrac
         topopt::Primitive pr;

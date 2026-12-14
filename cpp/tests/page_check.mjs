@@ -58,19 +58,20 @@ const checkControls = async (target, moves) => {
     await dragBy(...handle, dx, dy, 2);
     const after = await position();
     if (after.some((v, i) => (v !== before[i]) !== axes.includes('xyz'[i])))
-      problems.push(target + ': wrong axes on ' + axes + ' drag');
+      problems.push(`${target}: wrong axes on ${axes} drag (${before} → ${after})`);
   }
 };
 // extra URL parameters as a third argument, e.g. "sparse=0&coarse=0"
 const extra = process.argv[4] ? '&' + process.argv[4] : '';
 await page.goto(`http://127.0.0.1:${server.address().port}/3d.html?readback=1&n=${n}${extra}`);
-for (const key of ['base', 'footbridge', 'deck', 'corners', 'footbridge']) {
-  if (key !== 'base') await page.selectOption('#scene', key);
+for (const [i, key] of ['footbridge', 'base', 'deck', 'corners', 'footbridge'].entries()) {
+  if (i) await page.selectOption('#scene', key);
   await page.waitForTimeout(600);
   const d0 = await settled(key, 40);
   const bridge = key === 'footbridge';
-  if (await page.isVisible('#bridgeHelp') !== bridge || await page.isVisible('#deckHelp') !== (key === 'deck') ||
-      await page.isVisible('#loadHelp') === bridge) problems.push(`${key}: wrong scene controls`);
+  const help = await page.textContent('#sceneHelp');
+  if (!help.includes({footbridge: 'orange', deck: 'center dot', base: 'wrist', corners: 'corner'}[key]))
+    problems.push(`${key}: wrong scene instructions`);
   if (key === 'footbridge') {
     const f0 = await page.evaluate(() => window.__footbridge());
     const h = f0.handles.find(h => h.index === 3);
@@ -107,6 +108,15 @@ for (const key of ['base', 'footbridge', 'deck', 'corners', 'footbridge']) {
     const d1 = await demo();
     if (d1.load.cy === d0.load.cy || d1.load.cx !== d0.load.cx || d1.load.cz !== d0.load.cz)
       problems.push(`${key}: expected motion along Y only`);
+    if (key === 'deck') {
+      const c = await page.evaluate(() => window.__gizmo().c);
+      await dragBy(...c, 110, 22);
+      const moved = (await demo()).load;
+      if (moved.cy !== d1.load.cy || Math.abs(moved.cx - d1.load.cx) < 0.08) problems.push('deck: center drag left the deck plane');
+      // The center drag reaches the near edge. Pull back into the slab.
+      await checkControls('load', [['xz', -140, -60]]);
+      if (moved.cz - (await demo()).load.cz < 0.08) problems.push('deck: load cannot cross the deck');
+    }
     if (key === 'base') {
       const c = await page.evaluate(() => window.__gizmo().c);
       await dragBy(c[0], c[1], -28, 8);

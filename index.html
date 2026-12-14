@@ -19,6 +19,7 @@
   main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 32px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
   .sub { color: var(--ink2); margin: 0 0 14px; }
+  h1 a { float: right; font-size: 14px; }
   .stage { position: relative; width: 100%; aspect-ratio: 2 / 1; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #fcfcfb; touch-action: none; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   #overlay { cursor: grab; }
@@ -55,7 +56,7 @@
 </head>
 <body>
 <main>
-  <h1>Realtime topology optimization</h1>
+  <h1>Realtime 2D topology optimization <a href="./3d.html">Try 3D</a></h1>
   <div class="stage" id="stage">
     <canvas id="gpu"></canvas>
     <canvas id="overlay"></canvas>
@@ -64,7 +65,7 @@
   </div>
   <div class="controls">
     <button id="toggle" disabled>Pause</button>
-    <label>Resolution <select id="res"><option value="256">512×256</option><option value="512">1024×512</option><option value="1024">2048×1024</option></select></label>
+    <label>Resolution <select id="res"></select></label>
     <label>Load width <input id="width" type="range" min="0.01" max="0.4" step="0.005" value="0.06"><output id="widthOut"></output></label>
     <label>Detail <input id="detail" type="range" min="0" max="1" step="0.01" value="0.6"><output id="detailOut"></output></label>
     <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
@@ -110,14 +111,14 @@
       and shrinks when only the shortest one does. This majorize&ndash;minimize step runs twice on the same frozen stresses, then the stiffness is updated and the next update starts.</p>
 
     <h2>Per frame</h2>
-    <p>Each frame runs as many updates as fit in about 12&nbsp;ms of GPU time (measured continuously, so the page holds 60 frames per second on any device); each update is one V-cycle
+    <p>Each frame runs as many updates as fit in about 12&nbsp;ms of GPU time (measured continuously to adapt to your GPU); each update is one V-cycle
       plus two design steps, everything on the GPU in WebGPU compute shaders. The step choice and the accuracy check are made on the GPU, so the CPU never waits for a result.
       When you drag the load only \(f\) changes: that frame spends two extra V-cycles bringing \(u\) up to date and restarts the step scale \(\tau\), so the design starts following
       the load right away. Small moves settle in a second or two; large rearrangements take a few seconds, because the frozen-stress bound only lets a member that carries load thin out
       gradually while a new one grows.</p>
   </section>
 </main>
-<script type="module" src="./demo/main.js"></script>
+<script type="module" src="./demo/main.js?v=fas"></script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "9ed88cdbd57344288caf99c45a04d5b4"}'></script><!-- End Cloudflare Web Analytics -->
 </body>
 </html>
