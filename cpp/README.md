@@ -19,7 +19,7 @@ apps/common/      host helpers shared by the frontends (device, readback, timing
 web/              the web page's static files: page.js and the built module (3d.html in the repository root loads them)
 examples/minimal/ how another project uses the library, in one file
 tests/            check.sh (fingerprints of solver, renderer and recorder results), page_check.mjs (the web page)
-tools/            fetch_deps.sh, build_web.sh, the check tools; migration/: comparisons against the retired JS
+tools/            dependency and web build scripts, regression tools, GPU profiles and traces
 third_party/      downloaded dependencies (gitignored)
 ```
 
@@ -97,11 +97,11 @@ The levels share the element operator, work vectors and scratch storage.
 
 The phase and the smooth part of the displacement use f32. The local displacement and
 correction vectors use three signed 18-bit components with a shared exponent per node.
-Set `f16Krylov = false` to store those vectors in f32. The option retains its original name.
+Set `packedVectors = false` to store those vectors in f32.
 The previous displacement increment fits in the spare word alongside the smooth field.
 The GPU runs the whole cycle without a CPU decision between passes.
 
-`coarseStart` selects the length of the initial coarse visit. `coarseStart2` uses quarter resolution
+`coarseStart` selects the length of the initial coarse visit. `quarterStart` uses quarter resolution
 for the first part of that visit. An edit can start another visit of up to `coarseOnMove` updates,
 with shorter visits for small movements. Unsupported depths are skipped. The demo starts at half
 resolution and uses `followLoad` to move the design and displacement with the load, tapering the motion
@@ -125,17 +125,18 @@ The first update after an edit always recomputes it.
 
 ### Diagnostics and integration
 
-Code that called `solver.activeSolver().grid()` should use `solver.activeGrid()` for the grid of
-the last update. Query the solver directly for its statistics and reference compliance. The
-takeover, conjugate-gradient and energy-gate options were removed from `SolverParams`.
-The [public header](include/topopt/solver.h) lists the remaining parameters and their defaults.
+The [public header](include/topopt/solver.h) lists solver parameters and their defaults.
+Use `activeGrid()` for the grid that produced the latest update. `requestStats()` asynchronously
+copies the first eight values of `SolverDiagnostics` (32 bytes). The trace tool reads the
+whole 64-byte record from `diagnosticsBuffer()` to include the defect and relaxation.
+Both use `SolverDiagnostics::Totals::stats()` for the objective and material fraction.
 
 - `onCoarseGrid()` predicts the next update. The reference compliance is computed on the
   opening grid and scaled between levels in unit-element coordinates. Its value depends on
   that initial discretization. Use the same normalization when comparing runs.
   `Stats::J` combines a variational estimate of compliance from the last state cycle with the volume
   and perimeter evaluated at the start of that same cycle. To compare designs, freeze the phase
-  (`scaleMax = 0`), disable sparse work, finish any coarse visit and converge the state with fixed data.
+  (`designStep = 0`), disable sparse work, finish any coarse visit and converge the state with fixed data.
 - `init()`, `requestStats()` and the diagnostic `displacement()` snapshot submit their own commands.
   A snapshot uses a separate buffer allocated on demand, with each row padded to 16 floats.
   Call `setLoad`, `setPrimitives`, `setParams` and `Renderer::setView` between submissions. They can
@@ -146,7 +147,7 @@ The [public header](include/topopt/solver.h) lists the remaining parameters and 
   a small coarsest level. At 512×256×256 the demo uses about 1.1–1.2 GiB of solver buffers.
   Textures, presentation and the driver require additional memory. Request the adapter's
   `maxBufferSize` and `maxStorageBufferBindingSize` limits for large grids.
-- `nu`, `e0` and `f16Krylov` are fixed at construction. Other parameters can change between updates.
+- `nu`, `e0` and `packedVectors` are fixed at construction. Other parameters can change between updates.
   Invalid arguments can throw `std::invalid_argument` or `std::logic_error`. The host owns the
   device error callback.
 
@@ -299,6 +300,25 @@ The renderer kernels live in `shaders/render/`. In `shaders/solver/`, `resrest` 
 the design. `downphi`, `upphi` and `basis` change the active resolution. The common definitions live
 in `inc/`. `Solver::shaderSources()` returns the expanded code for the pipelines created so far.
 
+## Solver tools
+
+`topopt_solver_trace` records GPU time and the objective for each step. Its default footbridge
+sequence uses the same two spline drags and clearance-box slide as `topopt_record`. Use
+`--settle` for a final solve with the design frozen. `topopt_solver_profile` times individual
+kernels. Both accept `--packed 0` to use f32 vectors.
+
+```sh
+cpp/build/native/apps/topopt_solver_trace --scene footbridge --n 256 --out trace.tsv --settle 20
+cpp/build/native/apps/topopt_solver_profile --scene base --n 256 --at 120,350 --reps 5
+```
+
+The trace tool's `--set name=value` and the checker's `param name value` use the field
+names in `SolverParams`. `designStep` scales the coarse design correction, `softMoveLimit`
+limits the predictor and corrector through their curvature, and `moveLimit` bounds each
+prolongated correction and local smoothing step. In a checker script, `dump pose` writes
+the design to `pose.phi`, the `SolverDiagnostics` record to `pose.diag` and the padded
+displacement to `pose.v`.
+
 ## Tests
 
 ```sh
@@ -324,30 +344,3 @@ After checking an intentional change, `check.sh <build dir> --update` refreshes 
 drags the load, spline points and clearance box. It checks the resulting positions, unchanged
 coordinates, solver statistics and browser errors. The native replays call the actual mouse handlers
 directly, bypassing window-system event delivery.
-
-## History: the JavaScript implementation
-
-The library is a port of the JavaScript solver, renderer and page that this project started with
-(`src/topopt3d_fast.js`, `src/wgsl3d_fast.js`, `src/render3d_fast.js`, `src/footbridge.js`, `demo/main3d.js`; last
-present in commit 7a7f529). Before the JavaScript side was deleted, both were compared on the same Dawn revision:
-solver fields bit for bit (all four scenes with drags, at 64x32x32, 128x64x64 and 256x128x128), rendered images
-pixel for pixel, the recorder's frames, the two web pages in headless Chromium, and the time per update at
-512x256x256. The current hierarchy, renderer and recorder have new fingerprints.
-
-`tools/migration/` keeps the scripts of that comparison. They extract the JavaScript from the git history into
-`cpp/build/js_7a7f529/` on first use and need the `ref` build and `npm install` (the Node `webgpu` package, playwright):
-
-```sh
-node cpp/tools/migration/solver_compare.mjs 32,64        # solver fields bit for bit + WGSL text; 128 works too
-node cpp/tools/migration/render_wgsl_compare.mjs         # renderer WGSL text, 74 variants
-node cpp/tools/migration/render_compare.mjs [--time]     # renderer pixels and view uniforms, 11 cases, 3 output paths
-node cpp/tools/migration/solver_time.mjs 256 base        # GPU ms per update at 512x256x256, C++ vs JS
-node cpp/tools/migration/web_compare.mjs 64 60 footbridge  # the two pages: n|default, frames, scene
-```
-
-`framehash.mjs` stands in for ffmpeg (`--ffmpeg cpp/tools/migration/framehash.mjs`, `FRAME_HASH_OUT=file`) and
-writes a SHA-256 per raw frame; with it the recorder's 950 frames (plain solver, one update per frame: the options
-of the `recorder_plain` case above) were compared with those of the JavaScript recorder at 640x360 and 1920x1080. That recorder was a working script outside the repository, so this one
-comparison cannot be repeated from the git history.
-
-The scripts are not needed for work on the library and can be deleted once nobody wants to repeat the comparison.

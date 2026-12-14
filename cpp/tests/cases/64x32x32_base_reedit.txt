@@ -6,7 +6,7 @@ param sparse 1
 param sparseRings 1
 param gamma 0.35
 param loadPad 0
-param f16Krylov 1
+param packedVectors 1
 support 0 0 0 0 1 1
 load 0.92 0.5 0.5 0.06 -1 1
 param followLoad 1

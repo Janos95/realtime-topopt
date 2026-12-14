@@ -234,10 +234,7 @@ struct App {
   uint64_t updates = 0, updCount = 0, frames = 0;
   double fpsT0 = 0, fps = 0, updRate = 0;
   // GPU time of frames
-  wgpu::QuerySet qs;
-  wgpu::Buffer qResolve;
-  struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; };  // state 0 free, 1 mapping, 2 mapped
-  std::vector<TsRead> tsPool;
+  std::optional<app::FrameTimer> timer;
   // pacing report
   double readyAt = -1, lastFrameT = -1;
   std::vector<double> frameMs, gpuMs;
@@ -384,21 +381,7 @@ struct App {
       bd.layout = overlay.GetBindGroupLayout(0); bd.entryCount = 1; bd.entries = &e;
       overlayBG = gpu.device.CreateBindGroup(&bd);
     }
-    if (gpu.timestamps) {
-      wgpu::QuerySetDescriptor qd;
-      qd.type = wgpu::QueryType::Timestamp; qd.count = 2;
-      qs = gpu.device.CreateQuerySet(&qd);
-      wgpu::BufferDescriptor bd;
-      bd.size = 16; bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-      qResolve = gpu.device.CreateBuffer(&bd);
-      for (int i = 0; i < 4; i++) {
-        TsRead t;
-        wgpu::BufferDescriptor rd;
-        rd.size = 16; rd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
-        t.buf = gpu.device.CreateBuffer(&rd);
-        tsPool.push_back(std::move(t));
-      }
-    }
+    if (gpu.timestamps) timer.emplace(gpu.device);
   }
 
   // ---- camera basis and projection to window pixels
@@ -599,15 +582,7 @@ struct App {
 
     gpu.instance.ProcessEvents();
     solver->update();
-    for (TsRead& t : tsPool) {
-      if (*t.state != 2) continue;
-      const int64_t* p = static_cast<const int64_t*>(t.buf.GetConstMappedRange(0, 16));
-      const double ms = p ? double(p[1] - p[0]) / 1e6 : 0;
-      t.buf.Unmap();
-      *t.state = 0;
-      if (args.report > 0 || args.replayStride) gpuMs.push_back(ms);
-      sched.measured(ms, t.k);
-    }
+    if (timer) timer->collect(sched, args.report > 0 || args.replayStride ? &gpuMs : nullptr);
     const bool ready = solver->ready();
     // Keep queued preview work from delaying the first interactive frames.
     if (ready && readyAt < 0) gpu.waitIdle();
@@ -628,29 +603,13 @@ struct App {
     }
     uint32_t kUsed = sched.beginFrame(ready && running, edited);
     wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-    TsRead* ts = nullptr;
-    if (qs && ready && running) for (TsRead& t : tsPool) if (*t.state == 0) { ts = &t; break; }
-    if (ts) {
-      wgpu::PassTimestampWrites tw;
-      tw.querySet = qs; tw.beginningOfPassWriteIndex = 0;
-      wgpu::ComputePassDescriptor d;
-      d.timestampWrites = &tw;
-      enc.BeginComputePass(&d).End();
-    }
+    auto* sample = ready && running && timer ? timer->begin(enc) : nullptr;
     app::encodeUpdates(*solver, enc, kUsed);
     renderer->setView(cam, load, scene->supports, fb ? fb->viewExtras(activeHandle() == 100) : topopt::ViewExtras{});
     // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
     renderer->encodeToStorage(enc, imageView, wgpu::TextureFormat::RGBA8Unorm, kUsed > 0 || needVolume);
     needVolume = false;
-    if (ts) {
-      wgpu::PassTimestampWrites tw;
-      tw.querySet = qs; tw.endOfPassWriteIndex = 1;
-      wgpu::ComputePassDescriptor d;
-      d.timestampWrites = &tw;
-      enc.BeginComputePass(&d).End();
-      enc.ResolveQuerySet(qs, 0, 2, qResolve, 0);
-      enc.CopyBufferToBuffer(qResolve, 0, ts->buf, 0, 16);
-    }
+    if (sample) timer->end(enc, *sample);
     Shapes sh;
     buildGizmo(sh);
     if (fakeCursor) {  // show the scripted pointer
@@ -685,15 +644,8 @@ struct App {
       }
       p.End();
     }
-    wgpu::CommandBuffer cb = enc.Finish();
-    gpu.device.GetQueue().Submit(1, &cb);
-    if (ts) {
-      ts->k = kUsed;
-      *ts->state = 1;
-      std::shared_ptr<int> state = ts->state;
-      ts->buf.MapAsync(wgpu::MapMode::Read, 0, 16, wgpu::CallbackMode::AllowProcessEvents,
-                       [state](wgpu::MapAsyncStatus s, wgpu::StringView) { *state = s == wgpu::MapAsyncStatus::Success ? 2 : 0; });
-    }
+    gpu.submit(enc);
+    if (sample) sample->map(kUsed);
     surface.Present();
 
     frames++; updates += kUsed; updCount += kUsed;

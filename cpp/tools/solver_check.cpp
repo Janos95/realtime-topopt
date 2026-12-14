@@ -1,19 +1,20 @@
 // Runs a scripted solver session for regression tests, field comparisons and timing (cpp/tests).
 //   topopt_solver_check <case.txt> <outdir>
 // case.txt, one command per line, executed in order:
-//   grid nx ny nz            (first)                 param <name> <value>     (before init; gamma, loadPad, volPenalty, eps, ...)
+//   grid nx ny nz            (first)                 param <name> <value>     (SolverParams field)
 //   prim ... / setprims ribbonLoad totalF            prescribed regions (see below), also to move them later
 //   support x0 y0 z0 x1 y1 z1                        load cx cy cz w wz F     (wz < 0: not set; also moves the load later)
 //   init                                             steps n
 //   trace            run one step, print its kernels
 //   controls         apply edits while paused
 //   clear            release prescribed regions and reinstate the patch load
-//   dump <name>      phi, scalar slots and displacement to <outdir>/<name>.{phi,S,v}
+//   dump <name>      phi, diagnostics and displacement to <outdir>/<name>.{phi,diag,v}
 //   hash <name>      their fingerprints on stdout;  render W H studio|classic  fingerprint of a rendered image
 //   shaders          WGSL of all pipelines created so far to <outdir>/shaders/
 //   time n blocks    GPU time per update: `blocks` blocks of n updates each, timestamps around every block
 //   stats            print the objective
 #include "common/native.h"
+#include "solver_params.h"
 #include "topopt/topopt.h"
 
 #include <algorithm>
@@ -46,8 +47,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < n; k++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver->encodeStep(enc);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
+        gpu.submit(enc);
       }
     };
     std::ifstream in(argv[1]);
@@ -58,30 +58,10 @@ int main(int argc, char** argv) {
       if (!(s >> cmd) || cmd[0] == '#') continue;
       if (cmd == "grid") s >> grid.nx >> grid.ny >> grid.nz;
       else if (cmd == "param") {
-        std::string k; double v; s >> k >> v;
-        if (k == "gamma") params.gamma = v;
-        else if (k == "followLoad") params.followLoad = v != 0;
-        else if (k == "loadPad") params.loadPad = int(v);
-        else if (k == "surfacePad") params.surfacePad = v != 0;
-        else if (k == "volPenalty") params.volPenalty = v;
-        else if (k == "eps") params.eps = v;
-        else if (k == "nu") params.nu = v;
-        else if (k == "e0") params.e0 = v;
-        else if (k == "emin") params.emin = v;
-        else if (k == "scaleMax") params.scaleMax = v;
-        else if (k == "mmMove") params.mmMove = v;
-        else if (k == "sparsePhiTol") params.sparsePhiTol = v;
-        else if (k == "sdsTau") params.sdsTau = v;
-        else if (k == "phi0") params.phi0 = v;
-        else if (k == "f16Krylov") params.f16Krylov = v != 0;
-        else if (k == "sparse") params.sparse = v != 0;
-        else if (k == "sparseRings") params.sparseRings = int(v);
-        else if (k == "coarseStart") params.coarseStart = int(v);
-        else if (k == "coarseStart2") params.coarseStart2 = int(v);
-        else if (k == "coarseOnMove") params.coarseOnMove = int(v);
-        else if (k == "coarseVoidStrip") params.coarseVoidStrip = v;
-        else if (k == "stateEvery") params.stateEvery = int(v);
-        else throw std::runtime_error("unknown param " + k);
+        std::string name;
+        double value;
+        if (!(s >> name >> value)) throw std::runtime_error("expected param <name> <value>");
+        app::setSolverParam(params, name, value);
         if (solver) solver->setParams(params);
       } else if (cmd == "support") {
         topopt::Support sp;
@@ -116,20 +96,19 @@ int main(int argc, char** argv) {
         auto enc = gpu.device.CreateCommandEncoder();
         if (cmd == "controls") solver->encodeControls(enc);
         else for (const auto& k : solver->encodeStepPerKernel(enc)) std::printf("%s %s\n", k.phase.c_str(), k.kernel.c_str());
-        auto cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
+        gpu.submit(enc);
       } else if (cmd == "dump" || cmd == "hash") {
         std::string name; s >> name;
         auto field = [&](const char* ext, const wgpu::Buffer& buf, uint64_t n) {
-          const auto data = gpu.readAs<float>(buf, 0, n);
+          const auto data = gpu.read<float>(buf, 0, n);
           for (auto x : data) if (!std::isfinite(x)) throw std::runtime_error("nonfinite value in " + name + ext);
           if (cmd == "dump") app::writeFile(out + "/" + name + ext, data.data(), n * 4);
           return (unsigned long long)app::fnv1a(data.data(), n * 4);
         };
         const auto phi = field(".phi", solver->phi(), grid.cells());
-        const auto slots = field(".S", solver->scalarSlots(), 4096);
+        const auto diagnostics = field(".diag", solver->diagnosticsBuffer(), sizeof(topopt::SolverDiagnostics) / sizeof(float));
         const auto v = field(".v", solver->displacement(), solver->displacementFloats());
-        if (cmd == "hash") std::printf("hash %s phi %016llx slots %016llx displacement %016llx\n", name.c_str(), phi, slots, v);
+        if (cmd == "hash") std::printf("hash %s phi %016llx diagnostics %016llx displacement %016llx\n", name.c_str(), phi, diagnostics, v);
       } else if (cmd == "render") {  // render W H studio|classic: fingerprint of the image of the current design
         topopt::RendererOptions ro;
         std::string look;
@@ -143,8 +122,7 @@ int main(int argc, char** argv) {
         R.setView(cam, {0.5, 0.9, 0.5, 0.3, 0.3, 1}, supports, extras);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         R.encode(enc);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
+        gpu.submit(enc);
         const auto px = gpu.read(R.output(), 0, uint64_t(ro.width) * ro.height * 4);
         std::printf("hash render %ux%u %s %016llx\n", ro.width, ro.height, look.c_str(), (unsigned long long)app::fnv1a(px.data(), px.size()));
       } else if (cmd == "shaders") {
@@ -159,26 +137,17 @@ int main(int argc, char** argv) {
         const topopt::Stats st = app::readStats(gpu, *solver);
         std::printf("update %llu: J %.6f  C %.6f  vol %.6f  per %.6f  volFrac %.4f  res %.3e\n", (unsigned long long)st.iteration, st.J, st.C, st.vol,
                     st.per, st.volFrac, st.res);
-      } else if (cmd == "slots") {  // print scalar slots: slots i j k ...
-        const std::vector<float> Sv = gpu.readAs<float>(solver->scalarSlots(), 0, 4096);
-        std::printf("slots");
-        int i2;
-        while (s >> i2) std::printf("  [%d] %.6g", i2, double(Sv[size_t(i2)]));
-        std::printf("\n");
       } else if (cmd == "time") {
         int n = 1, blocks = 10; s >> n >> blocks;
-        app::GpuTimer timer(gpu, 1);
-        if (!timer.available()) throw std::runtime_error("timestamp-query is not available");
+        if (n < 1 || blocks < 1) throw std::runtime_error("time needs positive steps and blocks");
+        app::GpuTimer timer(gpu.device);
         std::vector<double> ms;
         for (int b = 0; b < blocks; b++) {
           wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-          timer.begin(enc);
+          timer.stamp(enc, 0);
           for (int k = 0; k < n; k++) solver->encodeStep(enc);
-          timer.end(enc);
-          timer.resolve(enc);
-          wgpu::CommandBuffer cb = enc.Finish();
-          gpu.device.GetQueue().Submit(1, &cb);
-          ms.push_back(timer.readMs()[0] / n);
+          timer.stamp(enc, 1);
+          ms.push_back(gpu.submitTimed(enc, timer).ms() / n);
         }
         std::sort(ms.begin(), ms.end());
         std::printf("time: %d blocks of %d updates at update %llu: min %.3f ms/update, median %.3f, max %.3f\n", blocks, n,

@@ -81,12 +81,25 @@ Gpu createGpu(const GpuOptions& options) {
   return g;
 }
 
+void Gpu::submit(const wgpu::CommandEncoder& encoder) const {
+  auto cb = encoder.Finish();
+  device.GetQueue().Submit(1, &cb);
+}
+
 void Gpu::waitIdle() const {
   instance.WaitAny(device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}),
                    UINT64_MAX);
 }
 
-std::vector<uint8_t> Gpu::read(const wgpu::Buffer& buffer, uint64_t offset, uint64_t size) const {
+static const uint8_t* mapRead(const wgpu::Instance& instance, const wgpu::Buffer& buffer) {
+  auto mapped = buffer.MapAsync(wgpu::MapMode::Read, 0, buffer.GetSize(), wgpu::CallbackMode::WaitAnyOnly,
+                                [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+  if (instance.WaitAny(mapped, UINT64_MAX) != wgpu::WaitStatus::Success || buffer.GetMapState() != wgpu::BufferMapState::Mapped)
+    throw std::runtime_error("WebGPU: buffer readback failed");
+  return static_cast<const uint8_t*>(buffer.GetConstMappedRange());
+}
+
+void Gpu::readInto(const wgpu::Buffer& buffer, uint64_t offset, uint64_t size, void* out) const {
   const uint64_t padded = (size + 3) & ~uint64_t(3);
   wgpu::BufferDescriptor bd;
   bd.size = padded;
@@ -94,25 +107,16 @@ std::vector<uint8_t> Gpu::read(const wgpu::Buffer& buffer, uint64_t offset, uint
   wgpu::Buffer rb = device.CreateBuffer(&bd);
   wgpu::CommandEncoder enc = device.CreateCommandEncoder();
   enc.CopyBufferToBuffer(buffer, offset, rb, 0, padded);
-  wgpu::CommandBuffer cb = enc.Finish();
-  device.GetQueue().Submit(1, &cb);
-  bool ok = false;
-  instance.WaitAny(rb.MapAsync(wgpu::MapMode::Read, 0, padded, wgpu::CallbackMode::WaitAnyOnly,
-                               [&](wgpu::MapAsyncStatus s, wgpu::StringView) { ok = s == wgpu::MapAsyncStatus::Success; }),
-                   UINT64_MAX);
-  if (!ok) throw std::runtime_error("WebGPU: buffer readback failed");
-  const uint8_t* p = static_cast<const uint8_t*>(rb.GetConstMappedRange(0, padded));
-  std::vector<uint8_t> out(p, p + size);
+  submit(enc);
+  std::memcpy(out, mapRead(instance, rb), size);
   rb.Unmap();
-  rb.Destroy();
-  return out;
 }
 
 std::vector<uint8_t> Gpu::readTexture(const wgpu::Texture& texture, uint32_t width, uint32_t height) const {
   const uint32_t rowBytes = (width * 4 + 255) & ~255u;
   wgpu::BufferDescriptor bd;
   bd.size = uint64_t(rowBytes) * height;
-  bd.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+  bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
   wgpu::Buffer tmp = device.CreateBuffer(&bd);
   wgpu::CommandEncoder enc = device.CreateCommandEncoder();
   wgpu::TexelCopyTextureInfo src;
@@ -123,58 +127,18 @@ std::vector<uint8_t> Gpu::readTexture(const wgpu::Texture& texture, uint32_t wid
   dst.layout.rowsPerImage = height;
   wgpu::Extent3D ext{width, height, 1};
   enc.CopyTextureToBuffer(&src, &dst, &ext);
-  wgpu::CommandBuffer cb = enc.Finish();
-  device.GetQueue().Submit(1, &cb);
-  const std::vector<uint8_t> padded = read(tmp, 0, bd.size);
-  tmp.Destroy();
+  submit(enc);
+  const auto* padded = mapRead(instance, tmp);
   std::vector<uint8_t> out(size_t(width) * height * 4);
   for (uint32_t y = 0; y < height; y++) std::memcpy(&out[size_t(y) * width * 4], &padded[size_t(y) * rowBytes], size_t(width) * 4);
+  tmp.Unmap();
   return out;
 }
 
-GpuTimer::GpuTimer(const Gpu& gpu, uint32_t maxSpans) : gpu_(gpu), spans_(maxSpans) {
-  if (!gpu.timestamps) return;
-  wgpu::QuerySetDescriptor qd;
-  qd.type = wgpu::QueryType::Timestamp;
-  qd.count = 2 * maxSpans;
-  querySet_ = gpu.device.CreateQuerySet(&qd);
-  wgpu::BufferDescriptor bd;
-  bd.size = 16ull * maxSpans;
-  bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-  resolve_ = gpu.device.CreateBuffer(&bd);
-}
-
-void GpuTimer::begin(const wgpu::CommandEncoder& enc, uint32_t span) const {
-  if (!querySet_) return;
-  wgpu::PassTimestampWrites tw;
-  tw.querySet = querySet_;
-  tw.beginningOfPassWriteIndex = 2 * span;
-  wgpu::ComputePassDescriptor d;
-  d.timestampWrites = &tw;
-  enc.BeginComputePass(&d).End();
-}
-
-void GpuTimer::end(const wgpu::CommandEncoder& enc, uint32_t span) const {
-  if (!querySet_) return;
-  wgpu::PassTimestampWrites tw;
-  tw.querySet = querySet_;
-  tw.endOfPassWriteIndex = 2 * span + 1;
-  wgpu::ComputePassDescriptor d;
-  d.timestampWrites = &tw;
-  enc.BeginComputePass(&d).End();
-}
-
-void GpuTimer::resolve(const wgpu::CommandEncoder& enc) const {
-  if (!querySet_) return;
-  enc.ResolveQuerySet(querySet_, 0, 2 * spans_, resolve_, 0);
-}
-
-std::vector<double> GpuTimer::readMs() const {
-  std::vector<double> ms(spans_, 0.0);
-  if (!querySet_) return ms;
-  const std::vector<int64_t> t = gpu_.readAs<int64_t>(resolve_, 0, 2 * spans_);
-  for (uint32_t i = 0; i < spans_; i++) ms[i] = double(t[2 * i + 1] - t[2 * i]) / 1e6;
-  return ms;
+Gpu::Times Gpu::submitTimed(const wgpu::CommandEncoder& enc, const GpuTimer& timer, uint32_t count) const {
+  const auto& buffer = timer.resolve(enc, count);
+  submit(enc);
+  return {read<int64_t>(buffer, 0, count)};
 }
 
 void runUntilReady(const Gpu& gpu, topopt::Solver& solver) {

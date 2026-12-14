@@ -72,7 +72,7 @@ inline topopt::SolverParams& demoOptions() {
   static auto options = [] {
     topopt::SolverParams p;
     p.coarseStart = 120;
-    p.scaleMax = 1.25;
+    p.designStep = 1.25;
     p.coarseOnMove = 32;
     p.coarseVoidStrip = 4;
     p.followLoad = true;

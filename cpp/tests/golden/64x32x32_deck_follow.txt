@@ -1,5 +1,5 @@
-hash lowering phi 6c7b6a4d1d3a01ee slots 1f1a5d0c7e308ea9 displacement 2162cc55199dc79f
-hash settled phi 4634a2cb059b1d82 slots d241a2bd3d6af42e displacement 4ce8d3a3fe4629f6
-hash samePatch phi 477b431cc7f1f4ab slots f0c1e636a8ffa7c5 displacement de2b259140afcd35
-hash lifting phi 0801b669b500eb6a slots 756e872c5d17c4b2 displacement bd821f359f2a8a76
-hash final phi 667e7a5584c3e665 slots 6096406227e6c3c9 displacement ff5e4270b4f4596a
+hash lowering phi 6c7b6a4d1d3a01ee diagnostics 9b1b3dee0386ffb9 displacement 2162cc55199dc79f
+hash settled phi 4634a2cb059b1d82 diagnostics a3c338be18c7752a displacement 4ce8d3a3fe4629f6
+hash samePatch phi 477b431cc7f1f4ab diagnostics 1facb9a83338ca9d displacement de2b259140afcd35
+hash lifting phi 0801b669b500eb6a diagnostics 512cbee58f69e132 displacement bd821f359f2a8a76
+hash final phi 667e7a5584c3e665 diagnostics 3f7c85cd6bdfad61 displacement ff5e4270b4f4596a

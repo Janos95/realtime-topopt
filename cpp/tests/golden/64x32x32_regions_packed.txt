@@ -1,0 +1,8 @@
+hash u0000 phi d4d836eff3c96c83 diagnostics e4d3efc4e35c5f18 displacement 9ca69fa4232ad260
+hash u0001 phi 7c8833004257784d diagnostics d7979c8b0e47926d displacement a384b2cee570f68f
+hash u0010 phi 7f7300ee033f05e8 diagnostics e2d180276427381b displacement 25f3423542d2877d
+hash u0060 phi e989b129ac662752 diagnostics 81d39b3680a8403c displacement 6c8e2e13580887a5
+hash moved phi 64380bd1be73d897 diagnostics 961e7dfd82c14a31 displacement 718dbcf1e5fdc63a
+hash after phi cb5acc8552d09aba diagnostics 2f6bab16224e34f4 displacement 124b2c8cbd7dda7d
+hash render 640x360 studio eb346d70beaa1811
+hash render 320x180 classic 9703bf17a9c14a56

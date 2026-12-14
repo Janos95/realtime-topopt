@@ -1,6 +1,4 @@
-// Prints the footbridge scene's geometry (primitives, deck centerline, load glyph) for given control points, one
-// number per token with 17 significant digits, for the comparison against the retired JavaScript
-// implementation (cpp/tools/migration/solver_compare.mjs).
+// Prints the prescribed regions, deck samples and force markers for a footbridge pose.
 //   topopt_footbridge_dump <Lx> <Lz> <ny> <p1z> <p3z> <p2y> <boxcz>
 #include "common/footbridge.h"
 

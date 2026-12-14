@@ -9,13 +9,12 @@
 #include "topopt/solver.h"
 
 #include "gpu_util.h"
-#include "jsnum.h"
 #include "wgsl.h"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -26,11 +25,9 @@ namespace topopt {
 
 namespace {
 
-using jsnum::toPrecision;
+using Totals = SolverDiagnostics::Totals;
+static_assert(sizeof(Totals) == 32 && sizeof(SolverDiagnostics) == 64);
 
-// Shared with the solver kernels and diagnostic tools.
-constexpr uint32_t SL_FF = 127;
-constexpr uint32_t SL_INERTIA = 164, SL_SCALE = 167, SL_NSLOTS = 4096;
 const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
 
 using Word = uint32_t;
@@ -75,34 +72,28 @@ double blockRadius(double nu) {
   return std::max(18 * (1 + nu) / (11 - 12 * nu), 36 * (1 - 2 * nu) / (13 - 24 * nu));
 }
 
-// Slots 127..134 in inc/state.wgsl. Only these eight scalars cross
-// back to the CPU during normal operation.
-struct Totals {
-  float ff, fu, ru, rr, volume, perimeter, mass, phase;
-};
-
 // The initial solve and live statistics share one staging buffer. A restart can discard a pending map. Its callback
 // holds no references into the solver.
 struct Readback {
   static constexpr uint64_t bytes = sizeof(Totals);
   wgpu::Buffer rb;
-  std::shared_ptr<std::atomic<int>> result;
+  bool pending = false;
 
   void request(const wgpu::Device& device, const wgpu::Buffer& src) {
     if (!rb) rb = gpu::buffer(device, bytes, wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, "topopt.readback");
     auto enc = device.CreateCommandEncoder();
-    enc.CopyBufferToBuffer(src, SL_FF * 4, rb, 0, bytes);
+    enc.CopyBufferToBuffer(src, 0, rb, 0, bytes);
     auto cb = enc.Finish();
     device.GetQueue().Submit(1, &cb);
-    result = std::make_shared<std::atomic<int>>(0);
+    pending = true;
     rb.MapAsync(wgpu::MapMode::Read, 0, bytes, wgpu::CallbackMode::AllowSpontaneous,
-                [done = result](wgpu::MapAsyncStatus status, wgpu::StringView) { *done = status == wgpu::MapAsyncStatus::Success ? 1 : -1; });
+                [](wgpu::MapAsyncStatus, wgpu::StringView) {});
   }
 
   bool take(Totals& out) {
-    if (!result || !result->load()) return false;
-    if (result->load() < 0) throw std::runtime_error("topopt::Solver: scalar readback failed");
-    result.reset();
+    if (!pending || rb.GetMapState() == wgpu::BufferMapState::Pending) return false;
+    pending = false;
+    if (rb.GetMapState() != wgpu::BufferMapState::Mapped) throw std::runtime_error("topopt::Solver: scalar readback failed");
     const void* p = rb.GetConstMappedRange(0, bytes);
     if (!p) throw std::runtime_error("topopt::Solver: missing map");
     std::memcpy(&out, p, bytes);
@@ -140,7 +131,7 @@ struct Field {
   uint64_t allocated = 0;
   // V is the local displacement. The smooth component
   // lives in low and is prolonged on demand, even in untouched regions.
-  wgpu::Buffer V, low, phi, anchor, phiBase, S;
+  wgpu::Buffer V, low, phi, anchor, phiBase, scalars;
   wgpu::Buffer lag, r, snapshotV;
   wgpu::Sampler interp;
   wgpu::Buffer loadU, padU, padSave, downPadU;
@@ -182,18 +173,21 @@ struct Field {
     return gpu::buffer(device, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst | extra, label);
   }
   wgpu::Buffer uniform(uint64_t bytes) { return gpu::buffer(device, bytes, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, "topopt.solver.uniform"); }
-  void writeFloats(const wgpu::Buffer& b, uint64_t slot, std::initializer_list<float> v) { queue.WriteBuffer(b, slot * 4, v.begin(), v.size() * 4); }
+  void resetMotion(float relaxation) {
+    const float motion[] = {0, relaxation};
+    queue.WriteBuffer(scalars, offsetof(SolverDiagnostics, inertia), motion, sizeof motion);
+  }
 
   bool useLoadPad() const { return o.loadPad > 0; }
   wgsl::Defines defines() const {
     wgsl::Defines d;
-    d.set("PACK_WORK", o.f16Krylov);
+    d.set("PACK_WORK", o.packedVectors);
     d.set("SHIFT_N", (g.nx << levels.front().l) + 2);
     d.setFloat("ADD_OMEGA", .8 / radius);
     // elasticity constants of the modal element matrix
     const double nu = o.nu, lam = nu / ((1 + nu) * (1 - 2 * nu)), mu = 1 / (2 * (1 + nu));
-    d.set("K_LAM", toPrecision(lam / 16)).set("K_MU", toPrecision(mu / 16));
-    d.set("D0_BLK", toPrecision((lam + 4 * mu) / 9)).set("C0_BLK", toPrecision((lam + mu) / 12));
+    d.setFloat("K_LAM", lam / 16).setFloat("K_MU", mu / 16);
+    d.setFloat("D0_BLK", (lam + 4 * mu) / 9).setFloat("C0_BLK", (lam + mu) / 12);
     return d;
   }
 
@@ -270,7 +264,7 @@ struct Field {
     }
   }
   // ---------------------------------------------------------------- setup
-  uint64_t vectorBytes(const Level& lv) const { return lv.nn * (o.f16Krylov ? 8 : 12); }
+  uint64_t vectorBytes(const Level& lv) const { return lv.nn * (o.packedVectors ? 8 : 12); }
   void workspace() {
     constexpr uint64_t Fb = sizeof(float);
     Level& lv0 = levels[0];
@@ -320,7 +314,7 @@ struct Field {
     loadU = uniform(sizeof(Patch));
     padU = uniform(sizeof(Box));
     downPadU = uniform(sizeof(Box));
-    S = buf(SL_NSLOTS * 4, wgpu::BufferUsage::Uniform);
+    scalars = buf(sizeof(SolverDiagnostics), wgpu::BufferUsage::Uniform);
   }
 
   void setScene(std::span<const Support> supports) {
@@ -361,14 +355,14 @@ struct Field {
     auto axis = [&](double c, double w, uint32_t n) {
       w = std::max(0., w);
       auto bound = [&](double x) {
-        return float(std::clamp(useLoadPad() ? jsnum::round(x) : x, 0., double(n)));
+        return float(std::clamp(useLoadPad() ? std::round(x) : x, 0., double(n)));
       };
       return std::pair{bound(c * n - w / 2), bound(c * n + w / 2)};
     };
     const auto [x0, x1] = axis(ld.cx, ld.w * g.nx, g.nx);
     const auto [z0, z1] = axis(ld.cz, ld.wz >= 0 ? ld.wz * g.nz : ld.w * g.nx, g.nz);
     double y = std::clamp(ld.cy * g.ny, 0., double(g.ny));
-    if (useLoadPad() && !o.surfacePad) y = jsnum::round(y);
+    if (useLoadPad() && !o.surfacePad) y = std::round(y);
     const float fy = float(-ld.F / ((x1 - x0 + 1) * (z1 - z0 + 1)));
     const Patch next{x0, float(y), z0, fy, x1, float(y), z1};
     if (patch == next) return false;
@@ -464,8 +458,8 @@ struct Field {
       if (!ribbon) u[6 + k / 32] |= 1u << (k % 32);
       putF(off + 0, a[0]); putF(off + 1, a[1]); putF(off + 2, a[2]); putF(off + 3, r);
       putF(off + 4, b[0]); putF(off + 5, b[1]); putF(off + 6, b[2]); putF(off + 7, t);
-      const double hrCells = ribbon && pr.headroom > 0 ? std::min(65535.0, std::max(0.0, jsnum::round(pr.headroom / h))) : 0;
-      const double hrFracU = ribbon && width > 0 ? std::min(65535.0, std::max(1.0, jsnum::round(width * 1000))) : 0;
+      const double hrCells = ribbon && pr.headroom > 0 ? std::clamp(std::round(pr.headroom / h), 0., 65535.) : 0;
+      const double hrFracU = ribbon && width > 0 ? std::clamp(std::round(width * 1000), 1., 65535.) : 0;
       const uint32_t extra = hrCells > 0 ? ((uint32_t(hrFracU) << 16) | uint32_t(hrCells)) : 0;
       u[off + 8] = uint32_t(pr.kind); u[off + 9] = uint32_t(pr.role); u[off + 10] = pr.flags; u[off + 11] = extra;
     }
@@ -485,7 +479,7 @@ struct Field {
     const Level& lv0 = levels[0];
     const uint32_t gx = ceilDiv(lv0.nnx, 16), gz = ceilDiv(lv0.nnz, 16);
     out.push_back(op3D("loadmap", 0, {}, {}, {{1, lv0.MASK}, {2, loadTexView}, {3, r}, {4, regU}}, gx, gz, 1));
-    out.push_back(op3D("sum", 0, {}, {gx * gz, 1}, {{1, r}, {2, S}}, 1, 1, 1));
+    out.push_back(op3D("sum", 0, {}, {gx * gz, 1}, {{1, r}, {2, scalars}}, 1, 1, 1));
   }
   void setPrimitives(std::span<const Primitive> prims, const RegionOptions& ro) {
     if (prims.size() > Solver::kMaxPrimitives) throw std::invalid_argument("topopt::Solver: too many primitives");
@@ -532,7 +526,7 @@ struct Field {
     const double onset = 16 * Cref * well / std::max(o.e0 - o.emin, 1.e-30);
     auto words = gridWords(h);
     words.insert(words.end(), {F(o.sparsePhiTol), F(onset)});
-    Binds b{{1, phi}, {2, occupiedBricks}, {3, V}, {4, low}, {5, S}};
+    Binds b{{1, phi}, {2, occupiedBricks}, {3, V}, {4, low}, {5, scalars}};
     if (!useRibbonLoad) b.emplace_back(9, loadU);
     Ops out;
     out.push_back(op3D("brickscan", 0, {{"PATCH", b01(!useRibbonLoad)}}, words, b, wx, by, bz));
@@ -540,10 +534,10 @@ struct Field {
                        ceilDiv(wx, 4), ceilDiv(by, 4), ceilDiv(bz, 4)));
     return out;
   }
-  Op fill(const wgpu::Buffer& Y, uint64_t words, Word value = 0, uint32_t start = 0) {
+  Op fill(const wgpu::Buffer& Y, uint64_t words, Word value = 0, uint32_t byteOffset = 0) {
     const auto groups = std::max(1u, ceilDiv(words, 256));
     const auto width = std::min(groups, 32768u);
-    return op3D("setu", 0, {}, {uint32_t(words), value, start}, {{1, Y}}, width, ceilDiv(groups, width), 1);
+    return op3D("setu", 0, {}, {uint32_t(words), value, byteOffset / 4}, {{1, Y}}, width, ceilDiv(groups, width), 1);
   }
   // Shared by all the operators of a cycle (inc/grid.wgsl).
   Words gridWords(const Level& a) const {
@@ -555,7 +549,7 @@ struct Field {
     const bool design = Cref > 0 && l + 1 < levels.size();
     data.insert(data.end(), {a.nex / 2 + 1, a.ney / 2 + 1, a.nez / 2 + 1, 1u << l,
         F(o.emin), F(o.e0), F(o.volPenalty / N), F(o.gamma / (SIGMA * g.ny * g.ny)),
-        F(o.eps), F(o.mmMove), F(o.sdsTau), F(design ? std::max(o.scaleMax, 0.) : 0.),
+        F(o.eps), F(o.moveLimit), F(o.softMoveLimit), F(design ? std::max(o.designStep, 0.) : 0.),
         F(Cref > 0 ? 1 / Cref : 0), F(omega)});
     return data;
   }
@@ -569,7 +563,7 @@ struct Field {
   Op descend(size_t l) {
     const auto& a = levels[l];
     const auto& child = levels[l + 1];
-    Binds b{{4, a.MASK}, {6, child.system}, {16, S}};
+    Binds b{{4, a.MASK}, {6, child.system}, {16, scalars}};
     Flags f;
     if (l == 0) {
       b.insert(b.end(), {{1, V}, {2, r}, {3, phi}, {5, lag}, {12, low}});
@@ -595,7 +589,7 @@ struct Field {
   Op smooth(size_t l, const wgpu::Buffer& from, const wgpu::Buffer& to, double weight) {
     const auto& a = levels[l];
     const bool leaf = l + 1 == levels.size();
-    Binds b{{3, a.system}, {4, a.MASK}, {8, S}};
+    Binds b{{3, a.system}, {4, a.MASK}, {8, scalars}};
     if (l > 1) b.emplace_back(5, to);
     Flags f;
     if (leaf) {
@@ -620,7 +614,7 @@ struct Field {
 
   Op relaxTop(bool state) {
     Flags f{{"MASK", std::to_string(maskMode())}};
-    Binds b{{1, lag}, {3, levels[1].delta}, {4, S}, {5, phi}, {9, interp}};
+    Binds b{{1, lag}, {3, levels[1].delta}, {4, scalars}, {5, phi}, {9, interp}};
     bindMask(b);
     if (state) {
       f.emplace_back("STATE", "1");
@@ -641,7 +635,7 @@ struct Field {
     auto [x, y, z] = groups(0);
     const uint32_t count = x * y * z;
     out.push_back(op3D("sum", 0, {}, {count, 0, F(o.volPenalty / N)},
-                       {{1, gpu::Res(lag, 4 * N, count * 32)}, {2, S}}, 1, 1, 1));
+                       {{1, gpu::Res(lag, 4 * N, count * 32)}, {2, scalars}}, 1, 1, 1));
     for (size_t l = 1; l < last; ++l) out.push_back(descend(l));
 
     // The final grid has only a displacement defect. Evaluate the
@@ -673,7 +667,7 @@ struct Field {
     Program p;
     if (o.sparse) p.activity = activityOps();
     cycle(p.state);
-    if (o.scaleMax > 0 && o.stateEvery > 1) p.fine.push_back(relaxTop(false));
+    if (o.designStep > 0 && o.stateEvery > 1) p.fine.push_back(relaxTop(false));
     return passes.emplace(std::move(p));
   }
 
@@ -735,9 +729,9 @@ struct Field {
   // coincident nodes are needed for a change of optimization depth.
   Op basis(Field& c, bool down) {
     const auto &f = levels[0], &h = levels[1];
-    Binds b{{1, V}, {2, c.V}, {3, low}, {4, h.MASK}, {5, S}};
+    Binds b{{1, V}, {2, c.V}, {3, low}, {4, h.MASK}, {5, scalars}};
     if (!down) {
-      b.emplace_back(6, c.S);
+      b.emplace_back(6, c.scalars);
       b.emplace_back(7, c.low);
     }
     return op3D("basis", 0, {{"DOWN", b01(down)}},
@@ -747,7 +741,7 @@ struct Field {
 
   Op snapshot() {
     const auto& h = levels[0];
-    return op3D("compose", 0, {}, params(0), {{1, V}, {2, h.MASK}, {3, snapshotV}, {4, S}, {12, low}},
+    return op3D("compose", 0, {}, params(0), {{1, V}, {2, h.MASK}, {3, snapshotV}, {4, scalars}, {12, low}},
                 ceilDiv(h.nnx, 32), ceilDiv(h.nny, 4), h.nnz);
   }
 
@@ -755,12 +749,12 @@ struct Field {
   // previous correction, which may now belong to a different root.
   void refresh(Ops& out) {
     local = 0;
-    out.push_back(fill(S, 1, F(0), SL_INERTIA));
+    out.push_back(fill(scalars, 1, F(0), offsetof(SolverDiagnostics, inertia)));
     if (useRibbonLoad) ribbonLoad(out);
   }
 
   void restrictTo(Field& c, const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-    Ops ops{freeOp(true, c), basis(c, true), fill(c.S, 1, F(1), SL_SCALE)};
+    Ops ops{freeOp(true, c), basis(c, true), fill(c.scalars, 1, F(1), offsetof(SolverDiagnostics, scale))};
     // The injected coefficients overwrite c.V. Discard the old
     // background, including corrections left by diagnostic snapshots.
     ops.push_back(fill(c.low, c.low.GetSize() / 4));
@@ -784,7 +778,7 @@ struct Field {
       ops.push_back(basis(c, false));
       refresh(ops);
       // The last fine-grid step size belongs to the previous pose.
-      ops.push_back(fill(S, 1, F(.15), SL_INERTIA + 1));
+      ops.push_back(fill(scalars, 1, F(.15), offsetof(SolverDiagnostics, relaxation)));
       if (o.followLoad) previous = loadProfile();
     }
     encode(enc, {{"correct", ops}}, ts);
@@ -885,26 +879,26 @@ struct Field {
   uint32_t local = 0;
   void relax(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
     const auto& p = program();
-    if (o.scaleMax > 0 && local % std::max(o.stateEvery, 1)) {
+    if (o.designStep > 0 && local % std::max(o.stateEvery, 1)) {
       encode(enc, {{"design", p.fine}}, ts);
     } else {
       encode(enc, {{"activity", p.activity}, {"state", p.state}}, ts);
     }
     ++local;
   }
-
-  Stats statsFrom(const Totals& t) const {
-    Stats st;
-    st.C = (double(t.fu) + t.ru) / Cref;  // 2 f.u - u.K.u = f.u + r.u
-    st.vol = t.volume;
-    st.per = t.perimeter;
-    st.J = st.C + st.vol + st.per;
-    st.volFrac = double(t.mass) / N;
-    st.phiMean = double(t.phase) / N;
-    st.res = std::sqrt(double(t.rr) / (t.ff > 0 ? t.ff : 1));
-    return st;
-  }
 };
+
+Stats SolverDiagnostics::Totals::stats(double referenceCompliance, uint64_t cells) const {
+  Stats st;
+  st.C = (double(fu) + ru) / referenceCompliance;  // 2 f.u - u.K.u = f.u + r.u
+  st.vol = volume;
+  st.per = perimeter;
+  st.J = st.C + st.vol + st.per;
+  st.volFrac = double(mass) / cells;
+  st.phiMean = double(phase) / cells;
+  st.res = std::sqrt(double(rr) / (ff > 0 ? ff : 1));
+  return st;
+}
 
 struct Solver::Impl {
   Kernels kernels;
@@ -946,7 +940,7 @@ struct Solver::Impl {
   static SolverParams parameters(SolverParams p, size_t l) {
     if (l) {
       p.stateEvery = 1;
-      p.scaleMax *= 2;
+      p.designStep *= 2;
       if (p.loadPad) p.loadPad = (p.loadPad + (1 << l) - 1) >> l;
     }
     return p;
@@ -955,7 +949,7 @@ struct Solver::Impl {
   // Keep every field once allocated. Parameters can enable a deeper
   // cycle later, without rebuilding the hierarchy or losing the iterate.
   void ensureFields(const wgpu::Device& device, const SolverParams& params) {
-    const size_t count = params.coarseStart2 ? 3 : (params.coarseStart || params.coarseOnMove ? 2 : 1);
+    const size_t count = params.quarterStart ? 3 : (params.coarseStart || params.coarseOnMove ? 2 : 1);
     for (size_t l = fields.size(); l < count && l + 1 < levels.size(); ++l) {
       const auto& lv = levels[l];
       if ((lv.nex | lv.ney | lv.nez) & 3u) break;
@@ -980,7 +974,7 @@ struct Solver::Impl {
     const uint64_t age = iter - lastMove;
     const double limit = travel ? std::min<double>(o.coarseOnMove, 2 + 4 * travel) : o.coarseStart;
     if (double(age) >= limit) return 0;
-    const bool quarter = !travel && age < uint64_t(std::max(0, o.coarseStart2));
+    const bool quarter = !travel && age < uint64_t(std::max(0, o.quarterStart));
     return std::min<size_t>(fields.size() - 1, quarter ? 2 : 1);
   }
 
@@ -994,8 +988,7 @@ struct Solver::Impl {
     // the step size. An eased release should not erase all motion.
     travel = (depth ? 0.875 * travel : 0) + cells;
     lastMove = iter;
-    auto& next = fields[target()];
-    next.writeFloats(next.S, SL_INERTIA, {0, std::min(0.35f, float(travel / 64))});
+    fields[target()].resetMotion(std::min(0.35f, float(travel / 64)));
   }
 
   void submitInit(Ops first = {}) {
@@ -1005,13 +998,13 @@ struct Solver::Impl {
     s.encode(enc, {{"solve", initBatch}});
     auto cmd = enc.Finish();
     s.queue.Submit(1, &cmd);
-    readback.request(s.device, s.S);
+    readback.request(s.device, s.scalars);
     initSteps += 4;
   }
 
   void init() {
     ready = false;
-    if (readback.result) readback = {};
+    if (readback.pending) readback = {};
     stats = {};
     statsSerial = 0;
     iter = lastMove = depth = lastLevel = 0;
@@ -1021,13 +1014,15 @@ struct Solver::Impl {
     auto& s = current();
     if (!haveScene || !(s.patch || s.useRibbonLoad)) throw std::logic_error("topopt::Solver: missing supports or load");
     auto enc = s.device.CreateCommandEncoder();
+    SolverDiagnostics initial{};
+    initial.relaxation = initial.scale = 1;
     for (auto& f : fields) {
       f.initialized = false;
       f.Cref = 0;
       enc.ClearBuffer(f.V);
       enc.ClearBuffer(f.anchor);
       if (f.phiBase) enc.ClearBuffer(f.phiBase);
-      f.writeFloats(f.S, SL_INERTIA, {0, 1, 0, 1});
+      f.queue.WriteBuffer(f.scalars, 0, &initial, sizeof initial);
       if (f.low) enc.ClearBuffer(f.low);
     }
     Ops init{s.fill(s.phi, s.N, F(s.o.phi0))};
@@ -1134,8 +1129,8 @@ const SolverParams& Solver::params() const { return d_->fine().o; }
 
 void Solver::setParams(const SolverParams& p) {
   auto& old = d_->fine().o;
-  if (p.nu != old.nu || p.e0 != old.e0 || p.f16Krylov != old.f16Krylov)
-    throw std::invalid_argument("topopt::Solver: nu, e0 and f16Krylov are fixed at construction");
+  if (p.nu != old.nu || p.e0 != old.e0 || p.packedVectors != old.packedVectors)
+    throw std::invalid_argument("topopt::Solver: nu, e0 and packedVectors are fixed at construction");
   d_->ensureFields(d_->fine().device, p);
   for (size_t i = 0; i < d_->fields.size(); ++i) {
     auto& f = d_->fields[i];
@@ -1217,7 +1212,8 @@ void Solver::update() {
     s.finish(v);
     return;
   }
-  s.stats = s.fields[s.statsLevel].statsFrom(v);
+  const auto& field = s.fields[s.statsLevel];
+  s.stats = v.stats(field.Cref, field.N);
   s.stats.iteration = s.statsIter;
   s.stats.coarse = s.statsLevel != 0;
   ++s.statsSerial;
@@ -1230,17 +1226,17 @@ bool Solver::onCoarseGrid() const { return d_->target() != 0; }
 
 void Solver::requestStats() {
   auto& s = *d_;
-  if (!s.ready || s.readback.result) return;
+  if (!s.ready || s.readback.pending) return;
   s.statsIter = s.iter;
   s.statsLevel = s.lastLevel;
-  s.readback.request(s.fine().device, s.fields[s.lastLevel].S);
+  s.readback.request(s.fine().device, s.fields[s.lastLevel].scalars);
 }
 
 const Stats& Solver::stats() const { return d_->stats; }
 uint64_t Solver::statsSerial() const { return d_->statsSerial; }
 const wgpu::Buffer& Solver::phi() const { return d_->fine().phi; }
 double Solver::referenceCompliance() const { return d_->fields[d_->lastLevel].Cref; }
-const wgpu::Buffer& Solver::scalarSlots() const { return d_->fields[d_->lastLevel].S; }
+const wgpu::Buffer& Solver::diagnosticsBuffer() const { return d_->fields[d_->lastLevel].scalars; }
 
 const wgpu::Buffer& Solver::displacement() const {
   auto& f = d_->fine();

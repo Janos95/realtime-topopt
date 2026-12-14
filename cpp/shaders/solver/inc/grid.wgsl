@@ -5,7 +5,7 @@ struct Grid {
   ny: u32, nz: u32,
   cx: u32, cy: u32, cz: u32, factor: u32,
   emin: f32, e0: f32, volume: f32, surface: f32,
-  eps: f32, moveLimit: f32, tau: f32, step: f32,
+  eps: f32, moveLimit: f32, softMoveLimit: f32, designStep: f32,
   invCref: f32, omega: f32,
 }
 @group(0) @binding(0) var<uniform> P: Grid;

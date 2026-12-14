@@ -1,7 +1,7 @@
 // Runs a scripted session and records, for every update, its GPU time and the optimizer's scalars: the before / after
 // harness for performance work ("time to a design state").
 //   topopt_solver_trace [--scene base|corners|deck|footbridge] [--n N] [--updates U] [--runs R] [--out FILE.tsv]
-//                       [--drag U0:U1:CY] [--no-script] [--f16 0|1] [--k K] [--dump-phi FILE] [--png FILE]
+//                       [--drag U0:U1:CY] [--no-script] [--packed 0|1] [--k K] [--dump-phi FILE] [--png FILE]
 //                       [--sparse 0|1] [--rings R] [--settle N]
 //                       [--set name=value] [--freeze-at U] [--window W]
 // Sessions: the footbridge runs the control part of the recorder's choreography (two spline points dragged, then the
@@ -14,73 +14,82 @@
 // Per update report the minimum GPU time over repeated runs, the
 // objective J = C + vol + per, and the material fraction. The summary lists J and material at fixed update counts and
 // at fixed amounts of accumulated GPU time.
+#include "common/footbridge_motion.h"
 #include "common/native.h"
 #include "common/scenes.h"
+#include "solver_params.h"
 #include "topopt/topopt.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <fstream>
 #include <string>
 #include <vector>
 
 namespace {
 
-using app::Vec3;
-
 struct Args {
   std::string scene = "footbridge", out, dumpPhi, png;
   uint32_t n = 256;
-  int updates = -1, runs = 1, dragFrom = -1, dragTo = -1, k = 1, f16 = -1, sparse = -1, rings = -1, settle = 0, window = 4;
-  int coarseStart = -1, freezeAt = -1;
+  int updates = -1, runs = 1, dragFrom = -1, dragTo = -1, k = 1, settle = 0, window = 4, freezeAt = -1;
   double dragCy = 0.5;
   bool script = true;
   std::vector<std::pair<std::string, double>> sets;  // --set name=value: solver parameters by name
 };
 
-double clamp01(double x) { return std::max(0.0, std::min(1.0, x)); }
-double ease(double t) { const double c = clamp01(t); return c * c * (3 - 2 * c); }
-double mixd(double a, double b, double t) { return a + (b - a) * t; }
-
-// the control part of the recorder's footbridge choreography (cpp/apps/headless/record.cpp)
-struct FootbridgeScript {
-  app::FootbridgeConfig cfg;
-  std::vector<Vec3> ptsStraight, ptsAfterP1, ptsSCurve;
-  explicit FootbridgeScript(const app::FootbridgeConfig& c) : cfg(c) {
-    const double y0 = cfg.points[0][1];
-    ptsStraight = cfg.points;
-    ptsAfterP1 = ptsStraight; ptsAfterP1[1] = {0.50, y0, 0.28};
-    ptsSCurve = ptsAfterP1; ptsSCurve[3] = {1.50, y0, 0.72};
-  }
-  static std::vector<Vec3> mix(const std::vector<Vec3>& a, const std::vector<Vec3>& b, double t) {
-    std::vector<Vec3> o;
-    for (size_t i = 0; i < a.size(); i++) o.push_back({mixd(a[i][0], b[i][0], t), mixd(a[i][1], b[i][1], t), mixd(a[i][2], b[i][2], t)});
-    return o;
-  }
-  // returns true when the controls changed at frame f
-  bool at(int f, std::vector<Vec3>& points, app::ClearBox& box) const {
-    bool changed = false;
-    points = ptsStraight;
-    box = cfg.clearBox; box.cz = 1.44;
-    if (f >= 230 && f <= 284) { points = mix(ptsStraight, ptsAfterP1, ease((f - 230) / 54.0)); changed = true; }
-    else if (f > 284 && f < 360) points = ptsAfterP1;
-    else if (f >= 360 && f <= 414) { points = mix(ptsAfterP1, ptsSCurve, ease((f - 360) / 54.0)); changed = true; }
-    else if (f > 414) points = ptsSCurve;
-    if (f >= 530 && f <= 584) { box.cz = mixd(1.44, 0.50, ease((f - 530) / 54.0)); changed = true; }
-    else if (f > 584) box.cz = 0.50;
-    return changed;
-  }
+struct Row {
+  double ms = 1e30, defect = 0, relaxation = 0;
+  topopt::Stats stats;
 };
 
-struct Row {
-  double ms = 1e30, J = 0, C = 0, vol = 0, per = 0, volFrac = 0;
-  double defect = 0, relaxation = 0;
-  bool coarse = false;
+// Each submission writes both timestamps and the exact grid's diagnostics
+// into one buffer. Wait only when its slot in the ring needs to be reused.
+struct Sample {
+  int64_t start, end;
+  topopt::SolverDiagnostics data;
+};
+
+struct Flight {
+  wgpu::Buffer buffer;
+  wgpu::Future mapped;
+  uint64_t cells = 0;
+  double reference = 0;
+
+  explicit Flight(const app::Gpu& gpu) {
+    wgpu::BufferDescriptor bd;
+    bd.size = sizeof(Sample);
+    bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+    buffer = gpu.device.CreateBuffer(&bd);
+  }
+
+  void submit(const app::Gpu& gpu, const wgpu::CommandEncoder& enc, const topopt::Solver& solver, const wgpu::Buffer& timestamps) {
+    cells = solver.activeGrid().cells();
+    reference = solver.referenceCompliance();
+    enc.CopyBufferToBuffer(timestamps, 0, buffer, 0, offsetof(Sample, data));
+    enc.CopyBufferToBuffer(solver.diagnosticsBuffer(), 0, buffer, offsetof(Sample, data), sizeof(Sample::data));
+    gpu.submit(enc);
+    mapped = buffer.MapAsync(wgpu::MapMode::Read, 0, sizeof(Sample), wgpu::CallbackMode::WaitAnyOnly,
+                             [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+  }
+
+  void collect(const app::Gpu& gpu, Row& row, uint64_t fineCells) {
+    if (gpu.instance.WaitAny(mapped, UINT64_MAX) != wgpu::WaitStatus::Success || buffer.GetMapState() != wgpu::BufferMapState::Mapped)
+      throw std::runtime_error("readback of a step failed");
+    Sample sample;
+    std::memcpy(&sample, buffer.GetConstMappedRange(), sizeof sample);
+    buffer.Unmap();
+    const auto& d = sample.data;
+    row.ms = std::min(row.ms, double(sample.end - sample.start) / 1e6);
+    row.stats = d.totals.stats(reference, cells);
+    row.stats.coarse = cells != fineCells;
+    row.defect = d.totals.fu > 0 ? double(d.rz) / d.totals.fu : 0;
+    row.relaxation = d.relaxation;
+  }
 };
 
 }  // namespace
@@ -97,71 +106,57 @@ int main(int argc, char** argv) {
     else if (k == "--out") a.out = next();
     else if (k == "--drag") { if (std::sscanf(next(), "%d:%d:%lf", &a.dragFrom, &a.dragTo, &a.dragCy) != 3) { std::fprintf(stderr, "--drag U0:U1:CY\n"); return 2; } }
     else if (k == "--no-script") a.script = false;
-    else if (k == "--f16") a.f16 = std::atoi(next());
+    else if (k == "--packed") a.sets.emplace_back("packedVectors", std::atoi(next()));
     else if (k == "--settle") a.settle = std::atoi(next());
-    else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
+    else if (k == "--coarse-start") a.sets.emplace_back("coarseStart", std::atoi(next()));
     else if (k == "--freeze-at") a.freezeAt = std::atoi(next());
-    else if (k == "--set") { const std::string kv = next(); const size_t eq = kv.find('='); if (eq == std::string::npos) { std::fprintf(stderr, "--set name=value\n"); return 2; } a.sets.emplace_back(kv.substr(0, eq), std::atof(kv.c_str() + eq + 1)); }
-    else if (k == "--sparse") a.sparse = std::atoi(next());
-    else if (k == "--rings") a.rings = std::atoi(next());
+    else if (k == "--set") {
+      const std::string kv = next();
+      const size_t eq = kv.find('=');
+      if (!eq || eq == std::string::npos) { std::fprintf(stderr, "--set name=value\n"); return 2; }
+      const char* value = kv.c_str() + eq + 1;
+      char* end;
+      const double v = std::strtod(value, &end);
+      if (end == value || *end || !std::isfinite(v)) { std::fprintf(stderr, "invalid value in %s\n", kv.c_str()); return 2; }
+      a.sets.emplace_back(kv.substr(0, eq), v);
+    }
+    else if (k == "--sparse") a.sets.emplace_back("sparse", std::atoi(next()));
+    else if (k == "--rings") a.sets.emplace_back("sparseRings", std::atoi(next()));
     else if (k == "--k") a.k = std::max(1, std::atoi(next()));
     else if (k == "--window") a.window = std::max(1, std::atoi(next()));
     else if (k == "--dump-phi") a.dumpPhi = next();
     else if (k == "--png") a.png = next();
-    else { std::fprintf(stderr, "usage: topopt_solver_trace [--scene S] [--n N] [--updates U] [--runs R] [--out FILE.tsv] [--drag U0:U1:CY] [--no-script] [--f16 0|1] [--k K] [--window W] [--settle N] [--dump-phi FILE] [--png FILE]\n       [--sparse 0|1] [--coarse-start N] [--rings R] [--set name=value] [--freeze-at U]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_solver_trace [--scene S] [--n N] [--updates U] [--runs R] [--out FILE.tsv] [--drag U0:U1:CY] [--no-script] [--packed 0|1] [--k K] [--window W] [--settle N] [--dump-phi FILE] [--png FILE]\n       [--sparse 0|1] [--coarse-start N] [--rings R] [--set name=value] [--freeze-at U]\n"); return 2; }
   }
   const app::Scene* sc = app::findScene(a.scene);
   if (!sc) { std::fprintf(stderr, "unknown scene\n"); return 2; }
   if (a.updates < 0) a.updates = sc->footbridge ? 950 : 700;
+  if (a.updates == 0 || a.runs < 1) { std::fprintf(stderr, "--updates and --runs must be positive\n"); return 2; }
   if (a.script && !sc->footbridge && a.dragFrom < 0) { a.dragFrom = 350; a.dragTo = 362; a.dragCy = a.scene == "deck" ? 0.5 : 0.3; }
   try {
-    app::Gpu gpu = app::createGpu({.verbose = true});
     const topopt::Grid grid{2 * a.n, a.n, a.n};
     topopt::SolverParams params = app::solverParams(*sc, grid.ny);
-    // without --sparse / --coarse-start: the demos' defaults (apps/common/scenes.h); --sparse 0 --coarse-start 0 --set
-    // coarseOnMove=0: the plain solver
-    if (a.sparse >= 0) params.sparse = a.sparse > 0;
-    if (a.rings >= 0) params.sparseRings = a.rings;
-    if (a.coarseStart >= 0) params.coarseStart = a.coarseStart;
-    if (a.f16 >= 0) params.f16Krylov = a.f16 != 0;
     int deckThick = 0;
     double hrFrac = 0, hrHeight = 0;
     for (const auto& [name, v] : a.sets) {
-      if (name == "gamma") params.gamma = v;
-      else if (name == "volPenalty") params.volPenalty = v;
-      else if (name == "followLoad") params.followLoad = v != 0;
-      else if (name == "sdsTau") params.sdsTau = v;
-      else if (name == "scaleMax") params.scaleMax = v;
-      else if (name == "mmMove") params.mmMove = v;
-      else if (name == "stateEvery") params.stateEvery = int(v);
-      else if (name == "deferShow") params.deferShow = v != 0;
-      else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
-      else if (name == "coarseStart2") params.coarseStart2 = int(v);
-      else if (name == "coarseOnMove") params.coarseOnMove = int(v);
-      else if (name == "eps") params.eps = v;
-      else if (name == "sparsePhiTol") params.sparsePhiTol = v;
-      else if (name == "deckThickCells") deckThick = int(v);  // (experiments: the footbridge deck's thickness in cells,
-      else if (name == "headroomWidthFrac") hrFrac = v;        //  the width of the void above it relative to the deck's)
+      if (name == "deckThickCells") deckThick = int(v);
+      else if (name == "headroomWidthFrac") hrFrac = v;
       else if (name == "headroom") hrHeight = v;
-      else { std::fprintf(stderr, "unknown parameter %s\n", name.c_str()); return 2; }
+      else app::setSolverParam(params, name, v);
     }
-    // The steps in flight: each has its own timer and its own mappable buffer, which receives the step's timestamps
-    // and scalar slots in the step's own command buffer and is mapped right after the submit. The tool blocks only
-    // when 2 * window steps are in flight, and then on the oldest one, with the others queued behind it, so the GPU
-    // never runs out of work. (A blocking readback submits a copy and waits for it, which drains the queue. With such
-    // readbacks per step the GPU idled most of the time, fell into a lower power state with half the memory clock,
-    // and cheap updates took 1.6 times as long as they do on a busy GPU.)
-    struct Flight { std::unique_ptr<app::GpuTimer> timer; wgpu::Buffer buf; wgpu::Future mapped; bool ok = false; };
-    const uint64_t kSlotBytes = 4096 * 4, kFlightBytes = 16 + kSlotBytes;
-    std::vector<Flight> ring(2 * size_t(std::max(1, a.window)));
-    for (Flight& fl : ring) {
-      fl.timer = std::make_unique<app::GpuTimer>(gpu, 1);
-      wgpu::BufferDescriptor bd;
-      bd.size = kFlightBytes;
-      bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-      fl.buf = gpu.device.CreateBuffer(&bd);
-    }
-    if (!ring[0].timer->available()) throw std::runtime_error("this device has no timestamp queries");
+    // Re-equilibrate the displayed field on the full grid.
+    auto frozen = params;
+    frozen.designStep = 0;
+    frozen.sparse = false;
+    frozen.stateEvery = 1;
+    frozen.coarseStart = frozen.quarterStart = frozen.coarseOnMove = 0;
+
+    app::Gpu gpu = app::createGpu({.verbose = true});
+    app::GpuTimer timer(gpu.device);
+    const int capacity = int(std::min(size_t(a.updates), 2 * size_t(a.window)));
+    std::vector<Flight> ring;
+    ring.reserve(size_t(capacity));
+    for (int i = 0; i < capacity; ++i) ring.emplace_back(gpu);
     std::vector<Row> rows(size_t(a.updates));
     double wallS = 1e30;  // wall time of the session (minimum over the runs): close to the GPU time when the GPU was busy throughout
     std::unique_ptr<topopt::Solver> solver;
@@ -171,14 +166,13 @@ int main(int argc, char** argv) {
       solver.reset();
       solver = std::make_unique<topopt::Solver>(gpu.device, grid, params);
       solver->setScene(sc->supports);
-      std::unique_ptr<FootbridgeScript> script;
+      app::FootbridgeConfig start;
       if (sc->footbridge) {
         fb.cfg = app::defaultFootbridgeConfig(grid.lx(), grid.lz());
         if (deckThick > 0) fb.cfg.deckThickCells = deckThick;
         if (hrFrac > 0) fb.cfg.headroomWidthFrac = hrFrac;
         if (hrHeight > 0) fb.cfg.headroom = hrHeight;
-        script = std::make_unique<FootbridgeScript>(fb.cfg);
-        if (a.script) script->at(0, fb.cfg.points, fb.cfg.clearBox);
+        start = fb.cfg;
         fb.rebuild(grid.ny);
         solver->setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
       } else {
@@ -187,72 +181,30 @@ int main(int argc, char** argv) {
       }
       solver->init();
       app::runUntilReady(gpu, *solver);
-      struct Pending { int u; size_t slot; bool coarse; double Cref, cells; };  // a submitted step and the grid that ran it
-      std::deque<Pending> pending;
       const auto wall0 = std::chrono::steady_clock::now();
+      auto collect = [&](int u) { ring[size_t(u % capacity)].collect(gpu, rows[size_t(u)], grid.cells()); };
       for (int u = 0; u < a.updates; u++) {
+        if (u >= capacity) collect(u - capacity);
         const int tu = u * a.k;  // the scripts are indexed by the update number
-        if (a.freezeAt >= 0 && tu == a.freezeAt) {
-          // from here on the design stays as it is: the rows show the state solver alone,
-          // J = the energy estimate of the objective, which rises to the frozen design's J as the state converges
-          topopt::SolverParams frozen = params;
-          frozen.scaleMax = 0; frozen.sparse = false; frozen.stateEvery = 1;
-          frozen.coarseStart = frozen.coarseOnMove = 0;
-          solver->setParams(frozen);
-        }
+        if (tu == a.freezeAt) solver->setParams(frozen);
         if (sc->footbridge) {
-          if (a.script && script->at(tu, fb.cfg.points, fb.cfg.clearBox)) {
+          if (a.script && app::footbridgeMotion(start, tu, fb.cfg)) {
             fb.rebuild(grid.ny);
             solver->setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
           }
         } else if (a.dragFrom >= 0 && tu + a.k > a.dragFrom && tu <= a.dragTo + a.k - 1) {
-          currentLoad.cy = mixd(sc->load.cy, a.dragCy, a.dragTo > a.dragFrom ? clamp01(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0);
+          const double t = a.dragTo > a.dragFrom ? std::clamp(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom), 0., 1.) : 1.;
+          currentLoad.cy = sc->load.cy + (a.dragCy - sc->load.cy) * t;
           solver->setLoad(currentLoad);
         }
-        const size_t w = size_t(u) % ring.size();
-        Flight& fl = ring[w];
-        wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        fl.timer->begin(enc);
+        Flight& flight = ring[size_t(u % capacity)];
+        auto enc = gpu.device.CreateCommandEncoder();
+        timer.stamp(enc, 0);
         for (int j = 0; j < a.k; j++) solver->encodeStep(enc);
-        fl.timer->end(enc);
-        fl.timer->resolve(enc);
-        // the timestamps, and the scalar slots of the grid that ran the step (a coarser one during the opening and
-        // after a move of the controls)
-        const auto cells = solver->activeGrid().cells();
-        enc.CopyBufferToBuffer(fl.timer->resolveBuffer(), 0, fl.buf, 0, 16);
-        enc.CopyBufferToBuffer(solver->scalarSlots(), 0, fl.buf, 16, kSlotBytes);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
-        fl.ok = false;
-        bool* ok = &fl.ok;
-        fl.mapped = fl.buf.MapAsync(wgpu::MapMode::Read, 0, kFlightBytes, wgpu::CallbackMode::WaitAnyOnly,
-                                    [ok](wgpu::MapAsyncStatus st, wgpu::StringView) { *ok = st == wgpu::MapAsyncStatus::Success; });
-        pending.push_back({u, w, cells != grid.cells(), solver->referenceCompliance(), double(cells)});
-        const bool last = u + 1 == a.updates;
-        while (!pending.empty() && (last || pending.size() >= ring.size())) {
-          const Pending pe = pending.front();
-          pending.pop_front();
-          Flight& done = ring[pe.slot];
-          gpu.instance.WaitAny(done.mapped, UINT64_MAX);
-          if (!done.ok) throw std::runtime_error("readback of a step failed");
-          const uint8_t* bytes = static_cast<const uint8_t*>(done.buf.GetConstMappedRange(0, kFlightBytes));
-          int64_t t[2];
-          std::memcpy(t, bytes, 16);
-          std::vector<float> S(4096);
-          std::memcpy(S.data(), bytes + 16, kSlotBytes);
-          done.buf.Unmap();
-          Row& r = rows[size_t(pe.u)];
-          r.ms = std::min(r.ms, double(t[1] - t[0]) / 1e6);
-          const double Cref = pe.Cref;
-          r.coarse = pe.coarse;
-          const double fv = S[128], rv = S[129];
-          r.defect = fv > 0 ? double(S[0]) / fv : 0;
-          r.relaxation = S[165];
-          r.C = (fv + rv) / Cref; r.vol = S[131]; r.per = S[132];
-          r.J = r.C + r.vol + r.per;
-          r.volFrac = double(S[133]) / pe.cells;
-        }
+        timer.stamp(enc, 1);
+        flight.submit(gpu, enc, *solver, timer.resolve(enc));
       }
+      for (int u = a.updates - capacity; u < a.updates; ++u) collect(u);
       gpu.waitIdle();
       wallS = std::min(wallS, std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count());
     }
@@ -261,8 +213,9 @@ int main(int argc, char** argv) {
       f << "u\tms\tJ\tC\tvol\tper\tvolFrac\tdefect\trelaxation\tcoarse\n";
       for (size_t u = 0; u < rows.size(); u++) {
         const Row& r = rows[u];
-        f << u << '\t' << r.ms << '\t' << r.J << '\t' << r.C << '\t' << r.vol << '\t'
-          << r.per << '\t' << r.volFrac << '\t' << r.defect << '\t' << r.relaxation << '\t' << r.coarse << '\n';
+        const auto& st = r.stats;
+        f << u << '\t' << r.ms << '\t' << st.J << '\t' << st.C << '\t' << st.vol << '\t'
+          << st.per << '\t' << st.volFrac << '\t' << r.defect << '\t' << r.relaxation << '\t' << st.coarse << '\n';
       }
     }
     double total = 0;
@@ -271,36 +224,29 @@ int main(int argc, char** argv) {
     for (const Row& r : rows) {
       total += r.ms;
       ms.push_back(r.ms);
-      nCoarse += r.coarse;
+      nCoarse += r.stats.coarse;
     }
     std::sort(ms.begin(), ms.end());
     std::printf("%s %ux%ux%u, %d steps of %d, %d runs, %zu coarse, GPU %.3f s, median %.2f ms, max %.2f ms, wall %.3f s\n",
                 sc->key.c_str(), grid.nx, grid.ny, grid.nz, a.updates, a.k, a.runs, nCoarse,
                 total / 1000, ms[ms.size() / 2], ms.back(), wallS);
     std::printf("  after updates:");
-    for (int u : {25, 50, 100, 150, 200, 300, 350, 400, 500, 600, 700, 800, 950}) if (u <= a.updates) std::printf("  %d: J %.4f %.2f%%", u, rows[size_t(u - 1)].J, 100 * rows[size_t(u - 1)].volFrac);
+    for (int u : {25, 50, 100, 150, 200, 300, 350, 400, 500, 600, 700, 800, 950}) if (u <= a.updates) std::printf("  %d: J %.4f %.2f%%", u, rows[size_t(u - 1)].stats.J, 100 * rows[size_t(u - 1)].stats.volFrac);
     std::printf("\n  after GPU s:  ");
     double acc = 0;
     size_t at = 0;
     for (double sec : {0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0}) {
       while (at < rows.size() && acc + rows[at].ms <= sec * 1000) acc += rows[at++].ms;
       if (at == 0 || at >= rows.size()) { if (at >= rows.size()) break; continue; }
-      std::printf("  %.1f: u%zu J %.4f %.2f%%", sec, at, rows[at - 1].J, 100 * rows[at - 1].volFrac);
+      std::printf("  %.1f: u%zu J %.4f %.2f%%", sec, at, rows[at - 1].stats.J, 100 * rows[at - 1].stats.volFrac);
     }
     std::printf("\n");
     if (a.settle > 0) {
-      // Re-equilibrate the displayed field on the full grid.
-      topopt::SolverParams frozen = params;
-      frozen.scaleMax = 0;
-      frozen.sparse = false;
-      frozen.stateEvery = 1;
-      frozen.coarseStart = frozen.coarseOnMove = 0;
       solver->setParams(frozen);
       for (int u = 0; u < a.settle; u++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver->encodeStep(enc);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
+        gpu.submit(enc);
         if (u % 8 == 7) gpu.waitIdle();
       }
       const topopt::Stats st = app::readStats(gpu, *solver);
@@ -311,10 +257,9 @@ int main(int argc, char** argv) {
       {  // (the design of a coarse grid that may still be running)
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver->encodeShow(enc);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
+        gpu.submit(enc);
       }
-      const std::vector<float> phi = gpu.readAs<float>(solver->phi(), 0, grid.cells());
+      const std::vector<float> phi = gpu.read<float>(solver->phi(), 0, grid.cells());
       app::writeFile(a.dumpPhi, phi.data(), phi.size() * 4);
     }
     if (!a.png.empty()) {
@@ -330,8 +275,7 @@ int main(int argc, char** argv) {
       solver->encodeShow(enc);
       renderer.setView(sc->cam, currentLoad, sc->supports, sc->footbridge ? fb.viewExtras(false) : topopt::ViewExtras{});
       renderer.encodeTo(enc, target.CreateView(), wgpu::TextureFormat::RGBA8Unorm);
-      wgpu::CommandBuffer cb = enc.Finish();
-      gpu.device.GetQueue().Submit(1, &cb);
+      gpu.submit(enc);
       const auto px = gpu.readTexture(target, ro.width, ro.height);
       app::writePng(a.png, ro.width, ro.height, px.data());
     }

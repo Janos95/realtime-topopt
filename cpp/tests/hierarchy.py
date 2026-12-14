@@ -1,5 +1,6 @@
 """Numerical checks independent of driver-specific fingerprints. Run via check.sh."""
 from array import array
+from collections import namedtuple
 from math import isclose, isfinite, sqrt
 from pathlib import Path
 from subprocess import run
@@ -20,6 +21,14 @@ def field(name):
     return array("f", (root / name).read_bytes())
 
 
+Diagnostics = namedtuple("Diagnostics", "ff fu ru rr volume perimeter mass phase "
+                                        "rz ribbon previousScale ray inertia relaxation carry scale")
+
+
+def diagnostics(name):
+    return Diagnostics(*field(name + ".diag"))
+
+
 def check_cost():
     # Evaluate volume and the discrete interface energy on the actual
     # frozen field, including one copy of each edge (Neumann boundary).
@@ -30,9 +39,9 @@ def check_cost():
                 for d, n in ((1, nx), (nx, ny), (nx*ny, ny)) if (i//d) % n)
     well = sum((x*(1-x))**2 for x in p)
     perimeter = 0.35 * (0.475*edges + well/0.95) / (sqrt(2)/6 * ny**2)
-    slots = field("fine.S")
-    assert isclose(volume, slots[131], rel_tol=2e-6), (volume, slots[131])
-    assert isclose(perimeter, slots[132], rel_tol=2e-6), (perimeter, slots[132])
+    totals = diagnostics("fine")
+    assert isclose(volume, totals.volume, rel_tol=2e-6), (volume, totals.volume)
+    assert isclose(perimeter, totals.perimeter, rel_tol=2e-6), (perimeter, totals.perimeter)
 
 
 with TemporaryDirectory() as directory:
@@ -41,7 +50,7 @@ with TemporaryDirectory() as directory:
     # last element's forces on the outermost nodes breaks this symmetry.
     # Independent Q1 assembly with E = 0.0001 + 0.9999 * 0.5², nu = 0.3.
     session("""grid 16 8 8
-param scaleMax 0
+param designStep 0
 support 0 0 0 0 1 1
 load 0.92 0.5 0.5 0.06 -1 1
 init
@@ -51,13 +60,13 @@ dump beam
     v = field("beam.v")
     tip = len(v)//3 + 4*32 + 16
     assert isclose(v[tip], v[tip+8*9*32], rel_tol=1e-4), "asymmetric end faces"
-    assert isclose(field("beam.S")[128], 15.03816407 * 0.25 / 0.250075, rel_tol=1e-4), "uniform Q1 compliance"
+    assert isclose(diagnostics("beam").fu, 15.03816407 * 0.25 / 0.250075, rel_tol=1e-4), "uniform Q1 compliance"
 
     # Add a single-cell beam on an edge of a soft cube. Arithmetic
     # averaging can make the coarse correction diverge on this test.
     # The reference is an independent Q1 solve with one nodal force.
     session("""grid 8 8 8
-param scaleMax 0
+param designStep 0
 param phi0 0.05
 support 0 0 0 0 1 1
 load 1 0 0 0 0 1
@@ -67,10 +76,10 @@ setprims 0 1
 steps 192
 dump rod
 """)
-    r = field("rod.S")
+    r = diagnostics("rod")
     assert field("rod.phi").count(1) == 8
-    assert isclose(r[128] + r[129], 481.981161, rel_tol=0.005)
-    assert r[130] < 0.01 * r[127], sqrt(r[130] / r[127])
+    assert isclose(r.fu + r.ru, 481.981161, rel_tol=0.005)
+    assert r.rr < 0.01 * r.ff, sqrt(r.rr / r.ff)
 
     # Uniform compression with zero Poisson ratio. A load scaled by t
     # gives J(x) = t² E(.5)/E(x) + (1-emin) x²/E(.5) for uniform phase x.
@@ -82,7 +91,7 @@ dump rod
 param nu 0
 param gamma 0
 param volPenalty {0.9999/e}
-param scaleMax 0
+param designStep 0
 param sparse 1
 param stateEvery {reuse}
 support 0 0 0 1 0 1
@@ -90,7 +99,7 @@ load 0.5 1 0.5 {1-1/n} {1-1/n} 1
 init
 steps 96
 dump equilibrium
-param scaleMax 1
+param designStep 1
 trace
 steps 78
 dump fixed
@@ -101,7 +110,7 @@ dump compressed
 """)
         # Both changes occur partway through a group of relaxations.
         assert trace.count("state resrest TOP=1") == 2, "changed parameters or load reused a stale stress"
-        assert isclose(field("equilibrium.S")[128], 1/(n*e), rel_tol=2e-5)
+        assert isclose(diagnostics("equilibrium").fu, 1/(n*e), rel_tol=2e-5)
         assert max(abs(x-0.5) for x in field("fixed.phi")) < 1e-3
         target = sqrt((1.2*e-1e-4)/0.9999)
         assert max(abs(x-target) for x in field("compressed.phi")) < 0.003
@@ -112,7 +121,7 @@ dump compressed
     # and prolongation can cancel each other's indexing errors.
     trace = session("""grid 16 16 16
 param nu 0
-param scaleMax 0
+param designStep 0
 param coarseOnMove 2
 support 0 0 0 1 0 1
 load 0.5 1 0.5 0.9375 0.9375 1
@@ -135,7 +144,7 @@ load 0.92 0.5 0.5 0.06 -1 1
 """
     # The low half of this phase's f32 encoding is a half-precision
     # NaN. A saved design must never be decoded as previous motion.
-    session(setup + """param scaleMax 0
+    session(setup + """param designStep 0
 param phi0 0.4999847412109375
 param coarseOnMove 4
 init
@@ -165,7 +174,7 @@ load 0.85 0.7 0.6 0.06 -1 1
     # Neither the old corrections nor the saved fine detail may leak
     # into the new run, even partway through a coarse visit.
     session(setup + """param coarseStart 33
-param coarseStart2 8
+param quarterStart 8
 param coarseOnMove 6
 init
 steps 46
@@ -183,12 +192,12 @@ dump again
     # A zero correction must be the identity even across two changes of
     # direction during a coarse visit, repeated displays and a region edit.
     trace = session(setup + """param coarseStart 44
-param coarseStart2 12
+param quarterStart 12
 param coarseOnMove 5
 init
 steps 96
 dump before
-param scaleMax 0
+param designStep 0
 load 0.91 0.48 0.47 0.06 -1 1
 trace
 steps 2
@@ -217,7 +226,7 @@ dump cleared
     # across a change of depth enabled after initialization.
     trace = session(setup + """init
 steps 36
-param scaleMax 0
+param designStep 0
 dump free
 param loadPad 2
 steps 1
@@ -246,7 +255,7 @@ dump moved
     # constant material must not open a crack along its underside.
     session(setup + """param coarseStart 30
 param phi0 1
-param scaleMax 0
+param designStep 0
 prim 1 1 0.25 0.40625 0.25 1.75 0.65625 0.75 0 0 0 0 0
 setprims 0 1
 init
@@ -266,7 +275,7 @@ support 0.95 0 0 1 0 1
 load 0.5 {height} 0.5 0.96 0.96 1
 init
 steps 80
-param scaleMax 0
+param designStep 0
 dump slab
 load 0.5 {height-1e-7} 0.5 0.96 0.96 1
 steps 1
@@ -287,7 +296,7 @@ dump back
     # Partial tiles, a short final mask word and overlapping solid, void
     # and free overrides at the far corner. Later primitives take priority.
     session("""grid 40 24 24
-param scaleMax 0
+param designStep 0
 support 0 0 0 0 1 1
 load 0.75 0.5 0.5 0.08 -1 1
 init
@@ -315,7 +324,7 @@ dump original
     # A fractional deck crosses a 32-bit mask boundary. The two boxes
     # have faces exactly on cell centers. The last one restores free phase.
     session("""grid 64 64 16
-param scaleMax 0
+param designStep 0
 param phi0 0.375
 support 0 0 0 0 1 1
 load 0.75 0.5 0.5 0.08 -1 1
@@ -335,7 +344,7 @@ dump across
     # reuse the same ribbon geometry and dispatches. ff is quadratic.
     ribbon = "prim 2 1 0.25 0.9 0.5 1.75 0.9 0.5 0.25 0.125 3 0 0"
     trace = session(f"""grid 32 16 16
-param scaleMax 0
+param designStep 0
 support 0 0 0 0 1 1
 {ribbon}
 setprims 1 1
@@ -351,20 +360,20 @@ steps 1
 dump stronger
 """)
     assert "regupd" not in trace, "a repeated mask restarted the edit"
-    ff = field("ribbonForce.S")[127]
-    assert ff > 0 and isclose(field("stronger.S")[127], 6.25*ff, rel_tol=2e-6)
+    ff = diagnostics("ribbonForce").ff
+    assert ff > 0 and isclose(diagnostics("stronger").ff, 6.25*ff, rel_tol=2e-6)
 
     # A point between eight nodes should be exactly a trilinear combination
     # of their loads. Check both the norm and the work using the returned u.
     session("""grid 32 16 16
-param scaleMax 0
+param designStep 0
 support 0 0 0 0 1 1
 load 0.7734375 0.53125 0.421875 0 0 2
 init
 steps 80
 dump point
 """)
-    u, slots = field("point.v"), field("point.S")
+    u, totals = field("point.v"), diagnostics("point")
     work = norm = 0
     for x, wx in [(24, 0.25), (25, 0.75)]:
         for y in (8, 9):
@@ -372,15 +381,15 @@ dump point
                 f = -2 * wx * 0.5 * wz
                 work += f * u[len(u)//3 + (z*17+y)*48+x]
                 norm += f*f
-    assert isclose(norm, slots[127], rel_tol=1e-6), (norm, slots[127])
-    assert isclose(work, slots[128], rel_tol=1e-4), (work, slots[128])
+    assert isclose(norm, totals.ff, rel_tol=1e-6), (norm, totals.ff)
+    assert isclose(work, totals.fu, rel_tol=1e-4), (work, totals.fu)
 
     # Coarse snapshots must include the accumulated smooth displacement
     # and must not perturb later corrections. At a coincident node the
     # displacement halves on each finer level in unit-element coordinates.
     opening = setup + """param coarseStart 96
-param coarseStart2 64
-param scaleMax 0
+param quarterStart 64
+param designStep 0
 load 0.75 0.5 0.5 0 0 1
 init
 """
@@ -394,7 +403,7 @@ dump with_reads
     for label, factor in (("quarter", 4), ("half", 2)):
         u = field(label+".v")
         work = -factor * u[len(u)//3 + (16*33+16)*80+48]
-        assert isclose(work, field(label+".S")[128], rel_tol=2e-4), (label, work)
+        assert isclose(work, diagnostics(label).fu, rel_tol=2e-4), (label, work)
     session(opening + "steps 104\ndump no_reads\n")
     for ext in (".phi", ".v"):
         assert field("with_reads"+ext) == field("no_reads"+ext), "snapshot changed the iterate"
@@ -405,14 +414,14 @@ dump with_reads
     session("""grid 128 64 64
 param followLoad 1
 param coarseStart 100
-param coarseStart2 60
+param quarterStart 60
 param coarseOnMove 24
 support 0 0 0 0 1 1
 load 0.92 0.4 0.5 0.06 -1 1
 init
 steps 40
 dump before
-param scaleMax 0
+param designStep 0
 load 0.92 0.65 0.5 0.06 -1 1
 steps 1
 dump after
@@ -428,7 +437,7 @@ dump after
     # The local residual must be recomputed immediately on each edit.
     trace = session(setup + """init
 steps 120
-param scaleMax 0
+param designStep 0
 load 0.92 0.465 0.5 0.06 -1 1
 trace
 load 0.92 0.47 0.47 0.06 -1 1
@@ -442,8 +451,8 @@ dump dense
     top = [l for l in trace.splitlines() if l.startswith("state resrest ") and "TOP=1" in l]
     assert len(top) == 2 and all("SPARSE=1" in l for l in top), top
     assert field("sparse.phi") == field("dense.phi")
-    a, b = field("sparse.S"), field("dense.S")
-    ca, cb = a[128]+a[129], b[128]+b[129]
+    a, b = diagnostics("sparse"), diagnostics("dense")
+    ca, cb = a.fu+a.ru, b.fu+b.ru
     assert cb > 0 and isclose(ca, cb, rel_tol=0.002), (ca, cb)
-    assert b[130] < 1e-4*b[127], sqrt(b[130]/b[127])
+    assert b.rr < 1e-4*b.ff, sqrt(b.rr/b.ff)
     print(f"ok       hierarchy, costs and sparse edits (compliance error {abs(ca/cb-1):.3%})")

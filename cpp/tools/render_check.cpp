@@ -1,8 +1,6 @@
-// Renders a given phi field with a given view through all three output paths and writes the raw pixels, for the
-// pixel comparison against the retired JavaScript renderer (cpp/tools/migration/render_compare.mjs writes the inputs
-// and compares the outputs).
+// Renders a given phase field and view through all three output paths and writes the raw pixels.
 //   topopt_render_check <case.txt> <phi.f32> <outdir> [--time]
-// case.txt (one item per line, numbers as written by JavaScript's String()):
+// case.txt (one item per line)
 //   grid nx ny nz | size W H | look studio|classic | smooth n | brick n
 //   cam az el dist fov sigma power | load cx cy cz w wz F   (wz < 0: not set) | support x0 y0 z0 x1 y1 z1
 //   arrows 0|1 | clearbox x0 y0 z0 x1 y1 z1 highlight | target x y z
@@ -65,8 +63,7 @@ int main(int argc, char** argv) {
     {
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
       R.encode(enc);
-      wgpu::CommandBuffer cb = enc.Finish();
-      gpu.device.GetQueue().Submit(1, &cb);
+      gpu.submit(enc);
       const auto px = gpu.read(R.output(), 0, uint64_t(W) * H * 4);
       app::writeFile(out + "/encode.rgba", px.data(), px.size());
       app::writePng(out + "/encode.png", W, H, px.data());
@@ -80,8 +77,7 @@ int main(int argc, char** argv) {
       wgpu::Texture target = gpu.device.CreateTexture(&td);
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
       R.encodeTo(enc, target.CreateView(), wgpu::TextureFormat::RGBA8Unorm);
-      wgpu::CommandBuffer cb = enc.Finish();
-      gpu.device.GetQueue().Submit(1, &cb);
+      gpu.submit(enc);
       const auto px = gpu.readTexture(target, W, H);
       app::writeFile(out + "/encodeTo.rgba", px.data(), px.size());
     }
@@ -89,31 +85,26 @@ int main(int argc, char** argv) {
       wgpu::Texture target = gpu.device.CreateTexture(&td);
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
       R.encodeToStorage(enc, target.CreateView(), wgpu::TextureFormat::RGBA8Unorm);
-      wgpu::CommandBuffer cb = enc.Finish();
-      gpu.device.GetQueue().Submit(1, &cb);
+      gpu.submit(enc);
       const auto px = gpu.readTexture(target, W, H);
       app::writeFile(out + "/encodeToStorage.rgba", px.data(), px.size());
     }
     if (timing) {
       // GPU time of volume prep + march into a color attachment (the page's path), min and median over repeats
-      app::GpuTimer timer(gpu, 2);
+      app::GpuTimer timer(gpu.device, 3);
       wgpu::Texture target = gpu.device.CreateTexture(&td);
       wgpu::TextureView view = target.CreateView();
       std::vector<double> full, marchOnly;
       for (int rep = 0; rep < 40; rep++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        timer.begin(enc, 0);
+        timer.stamp(enc, 0);
         R.encodeTo(enc, view, wgpu::TextureFormat::RGBA8Unorm, true);
-        timer.end(enc, 0);
-        timer.begin(enc, 1);
+        timer.stamp(enc, 1);
         R.encodeTo(enc, view, wgpu::TextureFormat::RGBA8Unorm, false);
-        timer.end(enc, 1);
-        timer.resolve(enc);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
-        const auto ms = timer.readMs();
-        full.push_back(ms[0]);
-        marchOnly.push_back(ms[1]);
+        timer.stamp(enc, 2);
+        const auto t = gpu.submitTimed(enc, timer, 3);
+        full.push_back(t.ms(0, 1));
+        marchOnly.push_back(t.ms(1, 2));
       }
       std::sort(full.begin(), full.end());
       std::sort(marchOnly.begin(), marchOnly.end());

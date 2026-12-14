@@ -4,6 +4,7 @@
 #include "common/scenes.h"
 #include "common/overlay.h"
 #include "common/schedule.h"
+#include "common/timing.h"
 #include "topopt/topopt.h"
 
 #include <emscripten/emscripten.h>
@@ -28,15 +29,13 @@ EM_JS(void, tp_present_pixels, (const uint8_t* px, int w, int h), {
 
 namespace {
 
-struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; };  // 0 free, 1 mapping, 2 mapped
-
 struct WebApp {
   wgpu::Instance instance;
   wgpu::Adapter adapter;
   wgpu::Device device;
   wgpu::Surface surface;
   wgpu::TextureFormat format = wgpu::TextureFormat::BGRA8Unorm;
-  bool timestamps = false, readback = false, classic = false, failed = false;
+  bool readback = false, classic = false, failed = false;
   topopt::Grid grid;
   std::unique_ptr<topopt::Solver> solver;
   std::unique_ptr<topopt::Renderer> renderer;
@@ -53,9 +52,7 @@ struct WebApp {
   uint64_t sceneId = 0;
   uint64_t updates = 0, updCount = 0, frames = 0, rafCount = 0, encoded = 0;
   double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0;
-  wgpu::QuerySet qs;
-  wgpu::Buffer qResolve;
-  std::vector<TsRead> tsPool;
+  std::optional<app::FrameTimer> timer;
   // readback path
   wgpu::Buffer rb;
   std::shared_ptr<int> rbState = std::make_shared<int>(0);
@@ -92,24 +89,7 @@ void createRenderer() {
 
 void onDevice() {
   WebApp& a = *A;
-  a.timestamps = a.device.HasFeature(wgpu::FeatureName::TimestampQuery);
-  if (a.timestamps) {
-    wgpu::QuerySetDescriptor qd;
-    // two query pairs: emdawnwebgpu passes an unset begin/end index on as 4294967295, which the browser rejects,
-    // so the pass at the start of the frame and the one at its end each write both of theirs
-    qd.type = wgpu::QueryType::Timestamp; qd.count = 4;
-    a.qs = a.device.CreateQuerySet(&qd);
-    wgpu::BufferDescriptor bd;
-    bd.size = 32; bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-    a.qResolve = a.device.CreateBuffer(&bd);
-    for (int i = 0; i < 4; i++) {
-      TsRead t;
-      wgpu::BufferDescriptor rd;
-      rd.size = 32; rd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
-      t.buf = a.device.CreateBuffer(&rd);
-      a.tsPool.push_back(std::move(t));
-    }
-  }
+  if (a.device.HasFeature(wgpu::FeatureName::TimestampQuery)) a.timer.emplace(a.device);
   if (!a.readback) {
     wgpu::EmscriptenSurfaceSourceCanvasHTMLSelector canvas;
     canvas.selector = "#gpu";
@@ -154,14 +134,7 @@ void frame(double now, bool dragging) {
   if (a.failed || !a.solver) return;
   a.instance.ProcessEvents();
   a.solver->update();
-  for (TsRead& t : a.tsPool) {
-    if (*t.state != 2) continue;
-    const int64_t* p = static_cast<const int64_t*>(t.buf.GetConstMappedRange(0, 32));
-    const double ms = p ? double(p[3] - p[0]) / 1e6 : 0;
-    t.buf.Unmap();
-    *t.state = 0;
-    a.sched.measured(ms, t.k);
-  }
+  if (a.timer) a.timer->collect(a.sched);
   if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
     a.sched.restart();
     a.busy = false;
@@ -192,15 +165,7 @@ void frame(double now, bool dragging) {
     a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
   }
   wgpu::CommandEncoder enc = a.device.CreateCommandEncoder();
-  TsRead* ts = nullptr;
-  if (a.running && a.timestamps) for (TsRead& t : a.tsPool) if (*t.state == 0) { ts = &t; break; }
-  if (ts) {
-    wgpu::PassTimestampWrites tw;
-    tw.querySet = a.qs; tw.beginningOfPassWriteIndex = 0; tw.endOfPassWriteIndex = 1;
-    wgpu::ComputePassDescriptor d;
-    d.timestampWrites = &tw;
-    enc.BeginComputePass(&d).End();
-  }
+  auto* sample = a.running && a.timer ? a.timer->begin(enc) : nullptr;
   app::encodeUpdates(*a.solver, enc, kUsed);
   a.encoded += kUsed;
   a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
@@ -213,15 +178,7 @@ void frame(double now, bool dragging) {
     a.renderer->encodeTo(enc, st.texture.CreateView(), a.format, volume);
   }
   a.needVolume = false; a.viewDirty = false;
-  if (ts) {
-    wgpu::PassTimestampWrites tw;
-    tw.querySet = a.qs; tw.beginningOfPassWriteIndex = 2; tw.endOfPassWriteIndex = 3;
-    wgpu::ComputePassDescriptor d;
-    d.timestampWrites = &tw;
-    enc.BeginComputePass(&d).End();
-    enc.ResolveQuerySet(a.qs, 0, 4, a.qResolve, 0);
-    enc.CopyBufferToBuffer(a.qResolve, 0, ts->buf, 0, 32);
-  }
+  if (sample) a.timer->end(enc, *sample);
   const double tSubmit = emscripten_get_now();
   wgpu::CommandBuffer cb = enc.Finish();
   a.device.GetQueue().Submit(1, &cb);
@@ -240,7 +197,7 @@ void frame(double now, bool dragging) {
     });
   }
   a.inflight++;
-  const bool wallTime = !a.timestamps && a.running;
+  const bool wallTime = !a.timer && a.running;
   a.device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous, [kUsed, tSubmit, wallTime, scene = a.sceneId](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
     if (!A) return;
     A->inflight--;
@@ -248,13 +205,7 @@ void frame(double now, bool dragging) {
     A->frames++; A->updates += kUsed; A->updCount += kUsed;
     if (wallTime) A->sched.measured(emscripten_get_now() - tSubmit, kUsed);
   });
-  if (ts) {
-    ts->k = kUsed;
-    *ts->state = 1;
-    std::shared_ptr<int> st = ts->state;
-    ts->buf.MapAsync(wgpu::MapMode::Read, 0, 32, wgpu::CallbackMode::AllowSpontaneous,
-                     [st](wgpu::MapAsyncStatus s, wgpu::StringView) { *st = s == wgpu::MapAsyncStatus::Success ? 2 : 0; });
-  }
+  if (sample) sample->map(kUsed);
   if (now - a.fpsT0 > 500) {
     const double dt = now - a.fpsT0;
     a.fps = a.frames * 1000 / dt; a.updRate = a.updCount * 1000 / dt; a.rafRate = a.rafCount * 1000 / dt;

@@ -33,7 +33,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let j = x + P.nx * (y + P.ny * z);
     V[j] = STATE_U[j];
 #endif
-    if (P.step <= 0.0 || x == P.nex || y == P.ney || z == P.nez || inPad(x, y, z)) { continue; }
+    if (P.designStep <= 0.0 || x == P.nex || y == P.ney || z == P.nez || inPad(x, y, z)) { continue; }
     let i = x + P.nex * (y + P.ney * z);
     let uv = (vec3f(f32(x), f32(y), f32(z)) + 0.5) / vec3f(size);
     let d = textureSampleLevel(D, linear, uv, 0.0).x;

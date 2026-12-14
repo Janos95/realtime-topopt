@@ -1,5 +1,4 @@
-// Writes the expanded WGSL of the shader variants the library uses into a directory, one file per variant, for
-// inspection and for the comparison against the retired JavaScript generators (cpp/tools/migration/render_wgsl_compare.mjs).
+// Writes the expanded WGSL of the renderer variants, one file per pipeline.
 //   topopt_wgsl_dump <outdir> [config]      config: studio (default) | classic | studio-smooth1 | classic-smooth2 | ...
 #include "topopt/topopt.h"
 

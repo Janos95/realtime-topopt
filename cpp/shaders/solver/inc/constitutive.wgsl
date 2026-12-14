@@ -12,8 +12,8 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
 fn stiffness(x: f32, g: f32) -> f32 {
   let well = P.surface / P.eps;
   let h = 2.0 * (P.volume + well) + 6.0 * P.volume * x * x + 12.0 * well * x * max(x - 1.0, 0.0)
-          + abs(g) / max(P.tau, 1.e-4);
-  return max(h, 3.0 * P.step * P.volume) + 1.e-30;
+          + abs(g) / max(P.softMoveLimit, 1.e-4);
+  return max(h, 3.0 * P.designStep * P.volume) + 1.e-30;
 }
 
 // Keep at least a tenth of the solid contribution to the tangent
@@ -21,5 +21,5 @@ fn stiffness(x: f32, g: f32) -> f32 {
 fn positiveStep(x: f32, d: f32) -> f32 { return max(-0.45 * x, d); }
 
 fn predictor(x: f32, g: f32, omega: f32) -> f32 {
-  return positiveStep(x, -0.3 * P.step * omega * g / stiffness(x, g));
+  return positiveStep(x, -0.3 * P.designStep * omega * g / stiffness(x, g));
 }

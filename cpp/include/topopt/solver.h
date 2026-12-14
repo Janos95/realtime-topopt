@@ -48,27 +48,25 @@ struct SolverParams {
   double nu = 0.3;                 // Poisson ratio
   double emin = 1e-4, e0 = 1;      // stiffness of void and of solid
   double phi0 = 0.5;               // uniform start value
-  // Coarse design correction in each coupled cycle. Zero scale freezes
-  // the design entirely. sdsTau sets a soft limit on the phase increment.
-  double scaleMax = 0.7;
-  double mmMove = 1;
-  double sdsTau = 0.15;
-  // Compact nodal vectors, including the persistent local displacement.
-  // Three signed 18-bit components share an exponent. Kept the legacy
-  // option name for callers. Disable for three f32 values per vector.
-  bool f16Krylov = true;
+  // Design corrections in a coupled cycle.
+  double designStep = 0.7;     // multiplier on the coarse step, zero freezes all design updates
+  double moveLimit = 1;        // hard limit on each prolongated correction and local smoothing step
+  double softMoveLimit = 0.15; // soft limit in the coarse predictor and corrector
+  // Three signed 18-bit components share an exponent. Disable to
+  // store three f32 values per nodal vector.
+  bool packedVectors = true;
 
   // Sparse relaxation on 4^3-cell bricks covering material, the
   // load and a halo. All nodes still receive the smooth correction.
   bool sparse = false;
   int sparseRings = 1;  // halo in bricks, clamped to 1..31
   double sparsePhiTol = 0.002;
-  int stateEvery = 1;  // local design relaxations per coupled cycle on the fine grid
+  int stateEvery = 1;  // run a coupled cycle every N fine updates, smoothing the design in between
 
   // Run a prefix of the updates on successively coarser meshes. A
   // control edit resets the age of the active mesh. Zero disables it.
   int coarseStart = 0;   // initial updates at half resolution or below
-  int coarseStart2 = 0;  // of those, initial updates at quarter resolution
+  int quarterStart = 0;  // of those, initial updates at quarter resolution
   int coarseOnMove = 0;  // maximum updates below full resolution after an edit
   double coarseVoidStrip = 0;  // minimum clearance beside a ribbon, coarse cells
   bool deferShow = false;  // batch several updates before encodeShow()
@@ -113,6 +111,19 @@ struct Stats {
   bool coarse = false;  // statistics for a coarser level
 };
 
+// Layout of diagnosticsBuffer() on the active grid. Matches Scalars in
+// shaders/solver/inc/state.wgsl. Only the totals are read for live stats.
+struct SolverDiagnostics {
+  struct Totals {
+    float ff, fu, ru, rr;  // dot products of load f, displacement u and residual r
+    float volume, perimeter, mass, phase;
+
+    Stats stats(double referenceCompliance, uint64_t cells) const;
+  } totals;
+  float rz, ribbon, previousScale, ray;
+  float inertia, relaxation, carry, scale;
+};
+
 class Solver {
  public:
   Solver(const wgpu::Device& device, Grid grid, const SolverParams& params = {});
@@ -123,7 +134,7 @@ class Solver {
   Grid grid() const;
   const SolverParams& params() const;
 
-  // Changes parameters between updates (everything except nu, e0 and f16Krylov, which are fixed at construction).
+  // Changes parameters between updates (everything except nu, e0 and packedVectors, which are fixed at construction).
   // Takes effect with the next encodeStep; the design is kept.
   void setParams(const SolverParams& params);
 
@@ -174,8 +185,8 @@ class Solver {
   const wgpu::Buffer& phi() const;
 
   // ---- for tests and tools
-  double referenceCompliance() const;      // set by init
-  const wgpu::Buffer& scalarSlots() const; // 4096 f32, see shaders/solver/inc/state.wgsl
+  double referenceCompliance() const;  // set by init
+  const wgpu::Buffer& diagnosticsBuffer() const;  // one SolverDiagnostics
   // Submits an f32 snapshot of the fine displacement. This allocates
   // a buffer on first use, with three planes and rows padded to 16 floats.
   const wgpu::Buffer& displacement() const;

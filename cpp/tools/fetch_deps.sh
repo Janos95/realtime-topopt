@@ -5,7 +5,7 @@
 #   tools/fetch_deps.sh [component ...]        default: dawn ninja
 #     dawn        prebuilt Dawn (WebGPU for the native frontends and tools), Linux x86_64
 #     dawn-ref    the Dawn revision that the fingerprints in cpp/tests/golden were made with (the one the Node package
-#                 webgpu@0.6.2 is built from): needed for cpp/tests/check.sh and the scripts in cpp/tools/migration
+#                 webgpu@0.6.2 is built from): needed for cpp/tests/check.sh
 #     ninja       ninja build tool (skip if you have one)
 #     emscripten  emsdk + the emdawnwebgpu package of the pinned Dawn release (for the web page)
 #     glfw        GLFW 3.4 built from source for the windowed frontend; without root this first downloads the X11 /

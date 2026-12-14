@@ -1,7 +1,5 @@
 #include "topopt/spline.h"
 
-#include "jsnum.h"
-
 #include <algorithm>
 #include <cmath>
 
@@ -19,7 +17,7 @@ Vec3 evalCatmullRom(std::span<const Vec3> pts, double u) {
   const Vec3 p1 = pts[i], p2 = pts[i + 1];
   const Vec3 p0 = i > 0 ? pts[i - 1] : Vec3{2 * p1[0] - p2[0], 2 * p1[1] - p2[1], 2 * p1[2] - p2[2]};
   const Vec3 p3 = i + 2 < n ? pts[i + 2] : Vec3{2 * p2[0] - p1[0], 2 * p2[1] - p1[1], 2 * p2[2] - p1[2]};
-  auto dist = [](const Vec3& a, const Vec3& b) { return jsnum::hypot({b[0] - a[0], b[1] - a[1], b[2] - a[2]}); };
+  auto dist = [](const Vec3& a, const Vec3& b) { return std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]); };
   const double t0 = 0;
   const double t1 = t0 + std::sqrt(std::max(dist(p0, p1), 1e-6));
   const double t2 = t1 + std::sqrt(std::max(dist(p1, p2), 1e-6));

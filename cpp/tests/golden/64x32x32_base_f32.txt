@@ -1,7 +1,7 @@
-hash u0000 phi a76e712878c50383 slots 1004e1f730eed73e displacement 45abf007916624bd
-hash u0001 phi 32e62f26275abcfa slots 4bafed79f81fdfef displacement 7f03e5428eb57965
-hash u0002 phi 980e090f60691f27 slots 9c576205996101c2 displacement 151abcb8a80f63df
-hash u0010 phi 400df3818a64c030 slots 0e8844dc5064351d displacement f517ef5344d9bd79
-hash u0060 phi 9395b7691a0898b2 slots 141e70538fcb086c displacement 0ef81fbcb341327e
+hash u0000 phi a76e712878c50383 diagnostics 95875e52f559af06 displacement 45abf007916624bd
+hash u0001 phi 32e62f26275abcfa diagnostics a877731fd8b2c1f3 displacement 7f03e5428eb57965
+hash u0002 phi 980e090f60691f27 diagnostics a3637878ea24e82a displacement 151abcb8a80f63df
+hash u0010 phi 400df3818a64c030 diagnostics d930d782cda10c01 displacement f517ef5344d9bd79
+hash u0060 phi 9395b7691a0898b2 diagnostics f3fc3a723da3ab94 displacement 0ef81fbcb341327e
 hash render 640x360 studio c8717f2fd052b0e7
 hash render 320x180 classic 14011fe4b72d596d

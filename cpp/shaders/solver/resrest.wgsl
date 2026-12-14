@@ -183,7 +183,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       let de = dEi(x) * d;
       let e = f32(P.factor) * de;
       cur = Ei(x) + de;
-      g = r + stiffness(x, r) * d / max(P.step, 1.e-4);
+      g = r + stiffness(x, r) * d / max(P.designStep, 1.e-4);
 #endif
       f = apply(u, upper, e);
 #if TOP

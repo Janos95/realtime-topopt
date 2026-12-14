@@ -1,7 +1,7 @@
 grid 64 32 32
 param gamma 0.18
 param loadPad 0
-param f16Krylov 1
+param packedVectors 1
 support 0 0 0 0 0.18 0.18
 support 0 0 0.82 0 0.18 1
 support 0 0.82 0 0 1 0.18

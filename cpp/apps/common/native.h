@@ -2,12 +2,11 @@
 // readbacks, GPU timestamps. Written against webgpu_cpp.h; the blocking parts need a native implementation (Dawn).
 #pragma once
 
-#include <webgpu/webgpu_cpp.h>
+#include "common/timing.h"
 
 #include "topopt/topopt.h"
 
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -28,19 +27,27 @@ struct Gpu {
   std::string adapterName, driver;
   bool timestamps = false;  // timestamp-query is enabled on the device
 
+  void submit(const wgpu::CommandEncoder& encoder) const;
+  // For offline measurements. Submit and wait for the requested timestamps.
+  struct Times {
+    std::vector<int64_t> ns;
+    double ms(size_t first = 0, size_t last = 1) const { return double(ns[last] - ns[first]) / 1e6; }
+  };
+  Times submitTimed(const wgpu::CommandEncoder& encoder, const GpuTimer& timer, uint32_t count = 2) const;
   // blocks until everything submitted so far has finished on the GPU
   void waitIdle() const;
-  // blocking readback of a buffer range (the buffer needs CopySrc usage)
-  std::vector<uint8_t> read(const wgpu::Buffer& buffer, uint64_t offset, uint64_t size) const;
-  template <class T>
-  std::vector<T> readAs(const wgpu::Buffer& buffer, uint64_t offset, uint64_t count) const {
-    const std::vector<uint8_t> bytes = read(buffer, offset, count * sizeof(T));
-    std::vector<T> v(count);
-    std::memcpy(v.data(), bytes.data(), bytes.size());
-    return v;
+  // CopySrc buffer, byte offset, number of T elements. Blocks until mapped.
+  template <class T = uint8_t>
+  std::vector<T> read(const wgpu::Buffer& buffer, uint64_t offset, uint64_t count) const {
+    std::vector<T> out(count);
+    readInto(buffer, offset, count * sizeof(T), out.data());
+    return out;
   }
   // blocking readback of mip level 0 of a 2D RGBA8/BGRA8 texture (needs CopySrc usage) as tightly packed rows
   std::vector<uint8_t> readTexture(const wgpu::Texture& texture, uint32_t width, uint32_t height) const;
+
+ private:
+  void readInto(const wgpu::Buffer& buffer, uint64_t offset, uint64_t size, void* out) const;
 };
 
 // an instance that supports blocking waits (WaitAny with a timeout)
@@ -49,27 +56,6 @@ wgpu::Instance createInstance();
 // Instance + high-performance adapter + device with the large buffer limits the 3D grids need and, when available,
 // timestamp-query and float32-filterable (the same requests as the web page makes). Throws std::runtime_error.
 Gpu createGpu(const GpuOptions& options = {});
-
-// GPU time of command ranges: begin()/end() write timestamps through empty compute passes around what the caller
-// encodes in between; resolve() adds the copy to a readback buffer; readMs() blocks and returns end - begin.
-class GpuTimer {
- public:
-  explicit GpuTimer(const Gpu& gpu, uint32_t maxSpans = 1);
-  bool available() const { return bool(querySet_); }
-  void begin(const wgpu::CommandEncoder& enc, uint32_t span = 0) const;
-  void end(const wgpu::CommandEncoder& enc, uint32_t span = 0) const;
-  void resolve(const wgpu::CommandEncoder& enc) const;
-  std::vector<double> readMs() const;  // one value per span; call after submit
-  const wgpu::QuerySet& querySet() const { return querySet_; }
-  // what resolve() writes: begin and end of each span in ns (16 bytes per span), for a copy in the same encoder
-  const wgpu::Buffer& resolveBuffer() const { return resolve_; }
-
- private:
-  const Gpu& gpu_;
-  uint32_t spans_;
-  wgpu::QuerySet querySet_;
-  wgpu::Buffer resolve_, read_;
-};
 
 // blocks until solver.init() has finished
 void runUntilReady(const Gpu& gpu, topopt::Solver& solver);

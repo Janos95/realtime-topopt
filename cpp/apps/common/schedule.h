@@ -1,6 +1,7 @@
 // Frame pacing shared by the native window, web page and recorder.
 #pragma once
 
+#include "common/timing.h"
 #include "topopt/topopt.h"
 
 #include <algorithm>
@@ -45,6 +46,66 @@ struct UpdateScheduler {
     acc -= count;
     return count;
   }
+};
+
+// Never wait for a timing sample in a live viewer. Skip the measurement if
+// all four staging buffers are still in flight. The solver keeps running.
+class FrameTimer {
+  // emdawnwebgpu passes an unset timestamp index to the browser as
+  // 4294967295. Write both ends of each marker pass and read the outer pair.
+  static constexpr uint32_t bytes = 4 * sizeof(int64_t);
+
+ public:
+  struct Sample {
+    wgpu::Buffer buffer;
+    uint32_t updates = 0;
+
+    void map(uint32_t k) {
+      updates = k;
+      buffer.MapAsync(wgpu::MapMode::Read, 0, bytes, wgpu::CallbackMode::AllowSpontaneous,
+                      [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+    }
+  };
+
+  explicit FrameTimer(const wgpu::Device& device) : timer_(device, 4) {
+    wgpu::BufferDescriptor bd;
+    bd.size = bytes;
+    bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+    for (auto& s : samples_) s.buffer = device.CreateBuffer(&bd);
+  }
+
+  void collect(UpdateScheduler& sched, std::vector<double>* log = nullptr) {
+    for (auto& s : samples_) {
+      if (s.buffer.GetMapState() != wgpu::BufferMapState::Mapped) continue;
+      const auto* p = static_cast<const int64_t*>(s.buffer.GetConstMappedRange(0, bytes));
+      const double ms = p ? double(p[3] - p[0]) / 1e6 : 0;
+      s.buffer.Unmap();
+      sched.measured(ms, s.updates);
+      if (log) log->push_back(ms);
+    }
+  }
+
+  Sample* begin(const wgpu::CommandEncoder& enc) {
+    for (auto& s : samples_) {
+      if (s.buffer.GetMapState() != wgpu::BufferMapState::Unmapped) continue;
+      wgpu::ComputePassDescriptor d;
+      d.timestampWrites = timer_.pass(0);
+      enc.BeginComputePass(&d).End();
+      return &s;
+    }
+    return nullptr;
+  }
+
+  void end(const wgpu::CommandEncoder& enc, Sample& s) const {
+    wgpu::ComputePassDescriptor d;
+    d.timestampWrites = timer_.pass(1);
+    enc.BeginComputePass(&d).End();
+    enc.CopyBufferToBuffer(timer_.resolve(enc, 4), 0, s.buffer, 0, bytes);
+  }
+
+ private:
+  GpuTimer timer_;
+  Sample samples_[4];
 };
 
 inline void encodeUpdates(topopt::Solver& solver, const wgpu::CommandEncoder& enc, uint32_t k) {

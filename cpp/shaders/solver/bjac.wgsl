@@ -39,7 +39,7 @@ const RELAX = 2.0 / 3.0;
 // Relax the design at the interpolated displacement. Include the
 // change in material in the force residual of the very same sweep.
 fn design(q: vec3u, j: u32, x: f32, r: f32, b: f32, dlo: mat4x3f, dhi: mat4x3f, force: ptr<function, Element>) -> f32 {
-  if (P.step <= 0.0 || (r == 0.0 && x == 0.0)) { return 0.; }
+  if (P.designStep <= 0.0 || (r == 0.0 && x == 0.0)) { return 0.; }
   var lo0: mat4x3f;
   var hi0: mat4x3f;
   for (var a = 0u; a < 4u; a++) {
@@ -57,7 +57,7 @@ fn design(q: vec3u, j: u32, x: f32, r: f32, b: f32, dlo: mat4x3f, dhi: mat4x3f, 
   let h0 = max(0.0, scale * work(f, lo0, hi0));
   let a = dEi(x);
   let g = r - a * ((S.ray - 1.) * h0 + S.ray * scale * RELAX * work(f, dlo, dhi));
-  let lambda = stiffness(x, r) / max(P.step, 1.e-4);
+  let lambda = stiffness(x, r) / max(P.designStep, 1.e-4);
   var d = b;
   let h = a * a * h0 / (Ei(x) + a * d);
 #if INHERIT

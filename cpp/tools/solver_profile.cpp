@@ -1,6 +1,6 @@
 // Per-kernel GPU profile of the optimizer's update, and how much of the grid holds material while a scene runs.
 //   topopt_solver_profile [--scene base|corners|deck|footbridge] [--n N] [--at U1,U2,...] [--reps R]
-//                         [--f16 0|1] [--occupancy EVERY] [--until U]
+//                         [--packed 0|1] [--occupancy EVERY] [--until U]
 // --at: after that many updates, R updates are encoded with every kernel in a pass of its own and timed with
 // timestamp queries. Report minima for each distinct sequence of kernels.
 // MB counts entire bound buffers, an upper bound on traffic.
@@ -23,7 +23,7 @@ struct Args {
   std::string scene = "base";
   uint32_t n = 256;
   std::vector<int> at{150};
-  int reps = 12, occupancy = 0, until = -1, f16 = -1, sparse = -1, rings = -1, coarseStart = -1;
+  int reps = 12, occupancy = 0, until = -1, packed = -1, sparse = -1, rings = -1, coarseStart = -1;
   double phiTol = 1e-3, minMs = 0.06;
   std::string dumpPhi;  // write the final design (nx * ny * nz f32) to this file
   bool raw = false;
@@ -33,11 +33,6 @@ std::vector<int> ints(const char* s) {
   std::vector<int> v;
   for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') p++; if (*p) p++; }
   return v;
-}
-
-void submit(const app::Gpu& gpu, const wgpu::CommandEncoder& enc) {
-  wgpu::CommandBuffer cb = enc.Finish();
-  gpu.device.GetQueue().Submit(1, &cb);
 }
 
 // fraction of bricks of edge B that hold a cell with phi > tol, and the same with one ring of bricks around them
@@ -75,7 +70,7 @@ int main(int argc, char** argv) {
     else if (k == "--reps") a.reps = std::atoi(next());
     else if (k == "--occupancy") a.occupancy = std::atoi(next());
     else if (k == "--until") a.until = std::atoi(next());
-    else if (k == "--f16") a.f16 = std::atoi(next());
+    else if (k == "--packed") a.packed = std::atoi(next());
     else if (k == "--sparse") a.sparse = std::atoi(next());
     else if (k == "--rings") a.rings = std::atoi(next());
     else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
@@ -83,7 +78,7 @@ int main(int argc, char** argv) {
     else if (k == "--min-ms") a.minMs = std::atof(next());
     else if (k == "--dump-phi") a.dumpPhi = next();
     else if (k == "--raw") a.raw = true;
-    else { std::fprintf(stderr, "usage: topopt_solver_profile [--scene S] [--n N] [--at U1,U2,...] [--reps R] [--f16 0|1] [--occupancy EVERY] [--until U] [--tol T] [--sparse 0|1] [--coarse-start N] [--rings R] [--min-ms MS] [--raw] [--dump-phi FILE]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_solver_profile [--scene S] [--n N] [--at U1,U2,...] [--reps R] [--packed 0|1] [--occupancy EVERY] [--until U] [--tol T] [--sparse 0|1] [--coarse-start N] [--rings R] [--min-ms MS] [--raw] [--dump-phi FILE]\n"); return 2; }
   }
   const app::Scene* sc = app::findScene(a.scene);
   if (!sc) { std::fprintf(stderr, "unknown scene\n"); return 2; }
@@ -92,7 +87,7 @@ int main(int argc, char** argv) {
     const topopt::Grid grid{2 * a.n, a.n, a.n};
     topopt::SolverParams params = app::solverParams(*sc, grid.ny);
     params.deferShow = false;  // (this tool reads phi() between updates)
-    if (a.f16 >= 0) params.f16Krylov = a.f16 != 0;
+    if (a.packed >= 0) params.packedVectors = a.packed != 0;
     if (a.sparse >= 0) params.sparse = a.sparse != 0;
     if (a.coarseStart >= 0) params.coarseStart = a.coarseStart;
     if (a.rings >= 0) params.sparseRings = a.rings;
@@ -106,23 +101,13 @@ int main(int argc, char** argv) {
     } else solver.setLoad(sc->load);
     solver.init();
     app::runUntilReady(gpu, solver);
-    std::printf("%s %ux%ux%u, packed nodal vectors %d, %.0f MiB of solver buffers\n", sc->key.c_str(), grid.nx, grid.ny, grid.nz, int(params.f16Krylov),
+    std::printf("%s %ux%ux%u, packed nodal vectors %d, %.0f MiB of solver buffers\n", sc->key.c_str(), grid.nx, grid.ny, grid.nz, int(params.packedVectors),
                 double(solver.bufferBytes()) / 1048576.0);
 
-    const uint32_t cap = 256;
-    wgpu::QuerySetDescriptor qd;
-    qd.type = wgpu::QueryType::Timestamp;
-    qd.count = 2 * cap;
-    wgpu::QuerySet qs = gpu.device.CreateQuerySet(&qd);
-    wgpu::BufferDescriptor bd;
-    bd.size = 16ull * cap;
-    bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-    wgpu::Buffer resolve = gpu.device.CreateBuffer(&bd);
-    std::vector<wgpu::PassTimestampWrites> writes(cap);
-    for (uint32_t i = 0; i < cap; i++) { writes[i].querySet = qs; writes[i].beginningOfPassWriteIndex = 2 * i; writes[i].endOfPassWriteIndex = 2 * i + 1; }
+    app::GpuTimer timer(gpu.device, 512);
 
     auto occupancy = [&](int u) {
-      const std::vector<float> phi = gpu.readAs<float>(solver.phi(), 0, grid.cells());
+      const std::vector<float> phi = gpu.read<float>(solver.phi(), 0, grid.cells());
       size_t mat = 0;
       double sum2 = 0, mn = 1e30, mx = -1e30;
       size_t tiny = 0, neg = 0;
@@ -145,7 +130,7 @@ int main(int argc, char** argv) {
         if (a.occupancy > 0 && u % a.occupancy == 0) occupancy(u);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver.encodeStep(enc);
-        submit(gpu, enc);
+        gpu.submit(enc);
         u++;
         if (u % 16 == 0) gpu.waitIdle();
       }
@@ -164,20 +149,18 @@ int main(int argc, char** argv) {
       std::map<std::string, Sample> groups;
       for (int rep = 0; rep < a.reps; rep++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        const auto spans = solver.encodeStepPerKernel(enc, [&](size_t i) { return i < cap ? &writes[i] : nullptr; });
-        if (spans.empty() || spans.size() > cap) throw std::runtime_error("invalid number of kernel timestamps");
+        const auto spans = solver.encodeStepPerKernel(enc, [&](size_t i) { return timer.pass(i); });
+        if (spans.empty()) throw std::runtime_error("no kernels recorded");
         const uint32_t n = uint32_t(spans.size());
-        enc.ResolveQuerySet(qs, 0, 2 * n, resolve, 0);
-        submit(gpu, enc);
+        const auto t = gpu.submitTimed(enc, timer, 2 * n);
         u++;
-        const auto t = gpu.readAs<int64_t>(resolve, 0, 2 * n);
         std::vector<double> ms(n);
         std::string key;
         for (uint32_t i = 0; i < n; i++) {
-          ms[i] = double(t[2 * i + 1] - t[2 * i]) / 1e6;
+          ms[i] = t.ms(2 * i, 2 * i + 1);
           key += spans[i].phase + "/" + spans[i].kernel + "\n";
         }
-        const double total = double(t[2 * n - 1] - t[0]) / 1e6;
+        const double total = t.ms(0, 2 * n - 1);
         if (a.raw) {  // every update on its own: the kernels above the threshold, in order
           std::printf("update %d: %.2f ms |", u - 1, total);
           for (uint32_t i = 0; i < n; i++) if (ms[i] >= a.minMs) std::printf(" %s %.2f", spans[i].kernel.substr(0, spans[i].kernel.find(' ')).c_str(), ms[i]);
@@ -218,7 +201,7 @@ int main(int argc, char** argv) {
     plain(last - u);
     if (a.occupancy > 0) occupancy(u);
     if (!a.dumpPhi.empty()) {
-      const std::vector<float> phi = gpu.readAs<float>(solver.phi(), 0, grid.cells());
+      const std::vector<float> phi = gpu.read<float>(solver.phi(), 0, grid.cells());
       app::writeFile(a.dumpPhi, phi.data(), phi.size() * 4);
     }
     const topopt::Stats st = app::readStats(gpu, solver);

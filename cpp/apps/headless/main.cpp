@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 
 namespace {
@@ -91,58 +92,6 @@ Args parse(int argc, char** argv) {
   return a;
 }
 
-void submit(const app::Gpu& gpu, const wgpu::CommandEncoder& enc) {
-  wgpu::CommandBuffer cb = enc.Finish();
-  gpu.device.GetQueue().Submit(1, &cb);
-}
-
-// timestamps of named passes: one query pair per name, summed over repeated names
-struct PassProfiler {
-  const app::Gpu& gpu;
-  wgpu::QuerySet qs;
-  wgpu::Buffer resolve;
-  std::vector<std::string> names;
-  std::vector<std::unique_ptr<wgpu::PassTimestampWrites>> writes;
-  uint32_t cap;
-  PassProfiler(const app::Gpu& g, uint32_t maxPasses) : gpu(g), cap(maxPasses) {
-    wgpu::QuerySetDescriptor qd;
-    qd.type = wgpu::QueryType::Timestamp;
-    qd.count = 2 * cap;
-    qs = gpu.device.CreateQuerySet(&qd);
-    wgpu::BufferDescriptor bd;
-    bd.size = 16ull * cap;
-    bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-    resolve = gpu.device.CreateBuffer(&bd);
-  }
-  topopt::PassTimestamps hook() {
-    return [this](const char* stage) -> const wgpu::PassTimestampWrites* {
-      if (names.size() >= cap) return nullptr;
-      auto w = std::make_unique<wgpu::PassTimestampWrites>();
-      w->querySet = qs;
-      w->beginningOfPassWriteIndex = uint32_t(2 * names.size());
-      w->endOfPassWriteIndex = uint32_t(2 * names.size() + 1);
-      names.emplace_back(stage);
-      writes.push_back(std::move(w));
-      return writes.back().get();
-    };
-  }
-  // call after encoding; returns ms per pass name (in first-use order) after the submit
-  std::vector<std::pair<std::string, double>> finish(const wgpu::CommandEncoder& enc) {
-    const uint32_t n = uint32_t(names.size());
-    enc.ResolveQuerySet(qs, 0, 2 * n, resolve, 0);
-    submit(gpu, enc);
-    const auto t = gpu.readAs<int64_t>(resolve, 0, 2 * n);
-    std::vector<std::pair<std::string, double>> out;
-    for (uint32_t i = 0; i < n; i++) {
-      const double ms = double(t[2 * i + 1] - t[2 * i]) / 1e6;
-      auto it = std::find_if(out.begin(), out.end(), [&](const auto& e) { return e.first == names[i]; });
-      if (it == out.end()) out.emplace_back(names[i], ms); else it->second += ms;
-    }
-    names.clear(); writes.clear();
-    return out;
-  }
-};
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -179,11 +128,9 @@ int main(int argc, char** argv) {
       targetView = target.CreateView();
     }
     const topopt::Camera cam = sc->cam;
-    app::GpuTimer timer(gpu, 1);
-    if ((a.bench || a.realtime) && !timer.available()) throw std::runtime_error("this device has no timestamp queries (needed for --bench / --realtime)");
+    std::optional<app::GpuTimer> timer;
+    if (a.bench || a.realtime || (gpu.timestamps && !a.video.empty())) timer.emplace(gpu.device);
 
-    // One session: init, then `updates` updates with the scripted drag. onFrame(u, load, encoder) may add passes to
-    // the update's encoder (rendering); afterFrame(u, ms) runs after the submit.
     auto loadAt = [&](int u) {
       topopt::Load ld = sc->load;
       if (a.dragFrom >= 0 && u >= a.dragFrom) {
@@ -206,17 +153,19 @@ int main(int argc, char** argv) {
         const topopt::Load ld = loadAt(u);
         if (!sc->footbridge && a.dragFrom >= 0 && u >= a.dragFrom && u <= a.dragTo) solver.setLoad(ld);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        timer.begin(enc);
+        if (timer) timer->stamp(enc, 0);
         solver.encodeStep(enc);
         if (render) {
           solver.encodeShow(enc);
           renderer->setView(camAt(u), ld, sc->supports, extras);
           renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
         }
-        timer.end(enc);
-        timer.resolve(enc);
-        submit(gpu, enc);
-        afterFrame(u, timer.available() ? timer.readMs()[0] : 0.0);
+        double ms = 0;
+        if (timer) {
+          timer->stamp(enc, 1);
+          ms = gpu.submitTimed(enc, *timer).ms();
+        } else gpu.submit(enc);
+        afterFrame(u, ms);
       }
     };
 
@@ -279,34 +228,45 @@ int main(int argc, char** argv) {
     std::printf("%s %ux%ux%u after %llu updates: J %.5f, material %.2f%%, state residual %.2e, %.0f MiB of solver buffers\n", sc->key.c_str(), a.grid.nx,
                 a.grid.ny, a.grid.nz, (unsigned long long)st.iteration, st.J, 100 * st.volFrac, st.res, double(solver.bufferBytes()) / 1048576.0);
 
-    if (a.profile) {
-      // GPU ms per pass: best of several single updates / frames
-      std::map<std::string, double> best;
-      std::vector<std::string> order;
-      PassProfiler prof(gpu, 32);
-      for (int rep = 0; rep < 12; rep++) {
-        wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        solver.encodeStep(enc, prof.hook());
-        solver.encodeShow(enc, prof.hook());
-        renderer->setView(cam, loadAt(a.updates), sc->supports, extras);
-        renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm, true, prof.hook());
-        for (const auto& [name, ms] : prof.finish(enc)) {
-          if (!best.count(name)) { best[name] = ms; order.push_back(name); } else best[name] = std::min(best[name], ms);
-        }
-      }
-      std::printf("GPU ms per pass (best of 12):");
-      for (const auto& n : order) std::printf("  %s %.3f", n.c_str(), best[n]);
-      std::printf("\n");
-    }
+    // Save the requested iterate before the extra profiling steps.
     if (!a.png.empty()) {
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
       solver.encodeShow(enc);
       renderer->setView(camAt(a.updates), loadAt(a.updates), sc->supports, extras);
       renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
-      submit(gpu, enc);
+      gpu.submit(enc);
       const auto px = gpu.readTexture(target, a.width, a.height);
       app::writePng(a.png, a.width, a.height, px.data());
       std::printf("wrote %s\n", a.png.c_str());
+    }
+    if (a.profile) {
+      // GPU ms per pass: best of several single updates / frames
+      std::map<std::string, double> best;
+      std::vector<std::string> order;
+      app::GpuTimer profiler(gpu.device, 64);
+      for (int rep = 0; rep < 12; rep++) {
+        wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
+        std::vector<std::string> names;
+        auto profile = [&](const char* name) {
+          names.emplace_back(name);
+          return profiler.pass(names.size() - 1);
+        };
+        solver.encodeStep(enc, profile);
+        solver.encodeShow(enc, profile);
+        renderer->setView(cam, loadAt(a.updates), sc->supports, extras);
+        renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm, true, profile);
+        const auto times = gpu.submitTimed(enc, profiler, uint32_t(2 * names.size()));
+        std::map<std::string, double> total;
+        for (size_t i = 0; i < names.size(); ++i) {
+          const auto& name = names[i];
+          if (best.try_emplace(name, 1e30).second) order.push_back(name);
+          total[name] += times.ms(2 * i, 2 * i + 1);
+        }
+        for (const auto& [name, ms] : total) best[name] = std::min(best[name], ms);
+      }
+      std::printf("GPU ms per pass (best of 12):");
+      for (const auto& n : order) std::printf("  %s %.3f", n.c_str(), best[n]);
+      std::printf("\n");
     }
     gpu.waitIdle();
   } catch (const std::exception& e) {

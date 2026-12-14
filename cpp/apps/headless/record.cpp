@@ -23,7 +23,7 @@
 // Outputs: <out> (H.264, with the label burnt in by ffmpeg's ass filter), <out>.perupdate.mkv (one video frame per
 // frame of the loop, for frame-by-frame comparisons), <out>.json (per-frame timings, updates and objective), and
 // with --stills eight PNG stills next to it.
-#include "common/footbridge.h"
+#include "common/footbridge_motion.h"
 #include "common/native.h"
 #include "common/overlay.h"
 #include "common/scenes.h"
@@ -62,8 +62,7 @@ double lerp(double a, double b, double t) { return a + (b - a) * t; }
 Vec3 lerp3(const Vec3& a, const Vec3& b, double t) { return {lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)}; }
 
 struct FrameState {
-  std::vector<Vec3> points;
-  app::ClearBox clearBox;
+  app::FootbridgeConfig bridge;
   bool ctrlChanged = false;
   topopt::Camera cam;
   double uiAlpha = 1;
@@ -79,46 +78,20 @@ struct FrameState {
 //   530..584  the clearance box is pushed under the deck;  588..729 the supports part around it (the UI fades from 695)
 //   730..     orbit to the final view
 struct Choreography {
-  app::FootbridgeConfig cfg;
   int total;
   double W, H;
-  std::vector<Vec3> ptsStraight, ptsAfterP1, ptsSCurve;
-  app::ClearBox boxStart, boxEnd;
-  topopt::Camera camStart;
+  app::FootbridgeConfig cfg = app::defaultFootbridgeConfig();
 
-  Choreography(int totalFrames, double w, double h) : cfg(app::defaultFootbridgeConfig(2, 1)), total(totalFrames), W(w), H(h) {
-    const double y0 = cfg.points[0][1];
-    ptsStraight = cfg.points;
-    ptsAfterP1 = ptsStraight; ptsAfterP1[1] = {0.50, y0, 0.28};
-    ptsSCurve = ptsAfterP1; ptsSCurve[3] = {1.50, y0, 0.72};
-    boxStart = cfg.clearBox; boxStart.cz = 1.44;
-    boxEnd = cfg.clearBox; boxEnd.cz = 0.50;
-    camStart.az = 0.56; camStart.el = 0.27; camStart.dist = 4.08; camStart.fov = 32;
-    camStart.target = Vec3{1.00, 0.42, 0.58};
-  }
-  static std::vector<Vec3> lerpPts(const std::vector<Vec3>& a, const std::vector<Vec3>& b, double t) {
-    std::vector<Vec3> o;
-    for (size_t i = 0; i < a.size(); i++) o.push_back(lerp3(a[i], b[i], t));
-    return o;
-  }
   FrameState at(int f) const {
     FrameState st;
-    st.points = ptsStraight;
-    st.clearBox = boxStart;
-    if (f >= 230 && f <= 284) { st.points = lerpPts(ptsStraight, ptsAfterP1, ease((f - 230) / 54.0)); st.ctrlChanged = true; }
-    else if (f > 284 && f < 360) st.points = ptsAfterP1;
-    else if (f >= 360 && f <= 414) { st.points = lerpPts(ptsAfterP1, ptsSCurve, ease((f - 360) / 54.0)); st.ctrlChanged = true; }
-    else if (f > 414) st.points = ptsSCurve;
-    if (f >= 530 && f <= 584) { st.clearBox.cz = lerp(boxStart.cz, boxEnd.cz, ease((f - 530) / 54.0)); st.ctrlChanged = true; }
-    else if (f > 584) st.clearBox = boxEnd;
-
-    st.cam = camStart;
+    st.ctrlChanged = app::footbridgeMotion(cfg, f, st.bridge);
+    st.cam = cfg.cam;
     if (f >= 730) {  // the move ends 25 frames before the end, so the video closes on a still view
       const double u = easeQuint((f - 730) / double(std::max(1, total - 25 - 730)));
-      st.cam.az = lerp(camStart.az, -0.56, u);
-      st.cam.el = lerp(camStart.el, 0.24, u) - 0.04 * std::sin(3.141592653589793 * u);
-      st.cam.dist = lerp(camStart.dist, 3.50, u);
-      st.cam.target = lerp3(*camStart.target, {1.00, 0.47, 0.50}, u);
+      st.cam.az = lerp(cfg.cam.az, -0.56, u);
+      st.cam.el = lerp(cfg.cam.el, 0.24, u) - 0.04 * std::sin(3.141592653589793 * u);
+      st.cam.dist = lerp(cfg.cam.dist, 3.50, u);
+      st.cam.target = lerp3(*cfg.cam.target, {1.00, 0.47, 0.50}, u);
     }
     if (f < 40) st.uiAlpha = 0.0;
     else if (f < 75) st.uiAlpha = ease((f - 40) / 35.0);
@@ -127,9 +100,9 @@ struct Choreography {
 
     const topopt::Projection B(st.cam, W, H);
     Vec3 p1s{}, p3s{}, bxs{};
-    B.project(st.points[1], p1s);
-    B.project(st.points[3], p3s);
-    B.project({st.clearBox.cx, st.clearBox.cy, st.clearBox.cz}, bxs);
+    B.project(st.bridge.points[1], p1s);
+    B.project(st.bridge.points[3], p3s);
+    B.project({st.bridge.clearBox.cx, st.bridge.clearBox.cy, st.bridge.clearBox.cz}, bxs);
     using P = std::array<double, 2>;
     const P entryPt{W * 0.22, H * 0.16}, restAfterP1{p1s[0] + W * 0.04, p1s[1] + H * 0.05}, restAfterP3{p3s[0] + W * 0.05, p3s[1] + H * 0.06},
         exitPt{bxs[0] + W * 0.14, bxs[1] + H * 0.12}, P1{p1s[0], p1s[1]}, P3{p3s[0], p3s[1]}, BX{bxs[0], bxs[1]};
@@ -183,21 +156,15 @@ int main(int argc, char** argv) {
     const uint32_t W = a.W, H = a.H;
     const int FPS = 60;
     const double FRAME = 1000.0 / FPS;
-    const Choreography ch(a.frames, W, H);
+    const Choreography ch{a.frames, double(W), double(H)};
     const app::FootbridgeConfig& cfg = ch.cfg;
     app::Gpu gpu = app::createGpu({.verbose = true});
-    if (!gpu.timestamps) throw std::runtime_error("this device has no timestamp queries");
 
     // Match the page's footbridge settings.
     const app::Scene* scene = app::findScene("footbridge");
     if (!scene) throw std::logic_error("no footbridge scene");
     topopt::Solver solver(gpu.device, grid, app::solverParams(*scene, grid.ny));
     solver.setScene(cfg.supports);
-    auto primsFor = [&](const FrameState& st) {
-      app::FootbridgeConfig c = cfg;
-      c.points = st.points; c.clearBox = st.clearBox;
-      return app::buildFootbridgePrimitives(c, a.n);
-    };
     topopt::RendererOptions ro;
     ro.width = W; ro.height = H;
     topopt::Renderer renderer(gpu.device, grid, solver.phi(), ro);
@@ -209,20 +176,7 @@ int main(int argc, char** argv) {
     const wgpu::TextureView targetView = target.CreateView();
 
     // Timestamp the start, the end of the updates, and the end of rendering.
-    wgpu::QuerySetDescriptor qd;
-    qd.type = wgpu::QueryType::Timestamp; qd.count = 3;
-    const wgpu::QuerySet qs = gpu.device.CreateQuerySet(&qd);
-    wgpu::BufferDescriptor qbd;
-    qbd.size = 32; qbd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
-    const wgpu::Buffer qResolve = gpu.device.CreateBuffer(&qbd);
-    auto stamp = [&](const wgpu::CommandEncoder& enc, uint32_t idx) {
-      wgpu::PassTimestampWrites tw;
-      tw.querySet = qs;
-      if (idx == 0) tw.beginningOfPassWriteIndex = 0; else tw.endOfPassWriteIndex = idx;
-      wgpu::ComputePassDescriptor d;
-      d.timestampWrites = &tw;
-      enc.BeginComputePass(&d).End();
-    };
+    app::GpuTimer timer(gpu.device, 3);
 
     // One run of the session; perFrame(f, state, built, timing) is called after each frame's submit. The first run
     // lets the page's policy decide every frame's number of updates and notes them in `schedule`; later runs repeat
@@ -230,7 +184,8 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> schedule;
     auto run = [&](const std::function<void(int, const FrameState&, const app::FootbridgePrimitives&, const FrameTiming&)>& perFrame) {
       const auto t0 = std::chrono::steady_clock::now();
-      solver.setPrimitives(primsFor(ch.at(0)).prims, {.ribbonLoad = true, .totalF = cfg.totalF});
+      auto built = app::buildFootbridgePrimitives(cfg, a.n);
+      solver.setPrimitives(built.prims, {.ribbonLoad = true, .totalF = cfg.totalF});
       solver.init();
       app::runUntilReady(gpu, solver);
       std::fprintf(stderr, "initialized %ux%ux%u at %ux%u in %.2f s\n", grid.nx, grid.ny, grid.nz, W, H,
@@ -241,34 +196,33 @@ int main(int argc, char** argv) {
       if (live) schedule.assign(size_t(a.frames), 0);
       for (int f = 0; f < a.frames; f++) {
         const FrameState st = ch.at(f);
-        auto built = primsFor(st);
         if (live && arriving.size() >= 2) {
           sched.measured(arriving.front().ms, arriving.front().k);
           arriving.pop_front();
         }
-        if (st.ctrlChanged) solver.setPrimitives(built.prims, {.ribbonLoad = true, .totalF = cfg.totalF});
+        if (st.ctrlChanged) {
+          built = app::buildFootbridgePrimitives(st.bridge, a.n);
+          solver.setPrimitives(built.prims, {.ribbonLoad = true, .totalF = cfg.totalF});
+        }
         if (live) schedule[size_t(f)] = sched.beginFrame();
         const uint32_t kUsed = schedule[size_t(f)];
         const bool coarse = solver.onCoarseGrid();
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        stamp(enc, 0);
+        timer.stamp(enc, 0);
         app::encodeUpdates(solver, enc, kUsed);
-        stamp(enc, 1);
+        timer.stamp(enc, 1);
+        if (f <= 16) for (auto& arrow : built.arrows) arrow.alpha = ease(f / 16.0);
         topopt::ViewExtras extras;
-        if (f < 16) for (auto& arrow : built.arrows) arrow.alpha *= ease(f / 16.0);
         extras.loadArrows = false;
         extras.arrows = built.arrows;
-        extras.clearBox = topopt::ViewExtras::Box{st.clearBox.lo(), st.clearBox.hi(), st.activeBox || st.hoverBox};
+        extras.clearBox = topopt::ViewExtras::Box{st.bridge.clearBox.lo(), st.bridge.clearBox.hi(), st.activeBox || st.hoverBox};
         renderer.setView(st.cam, {}, cfg.supports, extras);
         renderer.encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm, true);
-        stamp(enc, 2);
-        enc.ResolveQuerySet(qs, 0, 3, qResolve, 0);
-        wgpu::CommandBuffer cb = enc.Finish();
-        gpu.device.GetQueue().Submit(1, &cb);
-        const auto t = gpu.readAs<int64_t>(qResolve, 0, 3);
+        timer.stamp(enc, 2);
+        const auto t = gpu.submitTimed(enc, timer, 3);
         FrameTiming tm;
-        tm.stepMs = double(t[1] - t[0]) / 1e6;
-        tm.renderMs = double(t[2] - t[1]) / 1e6;
+        tm.stepMs = t.ms(0, 1);
+        tm.renderMs = t.ms(1, 2);
         tm.ms = tm.stepMs + tm.renderMs;
         tm.k = kUsed;
         tm.grid = kUsed && coarse != (solver.activeGrid().cells() < grid.cells()) ? -1 : int(coarse);
@@ -327,8 +281,8 @@ int main(int argc, char** argv) {
       std::vector<uint8_t> px = gpu.readTexture(target, W, H);
       if (f % 30 == 0 || f == a.frames - 1) { const topopt::Stats s = app::readStats(gpu, solver); J = s.J; vol = s.volFrac; haveStats = true; }
       app::FootbridgeOverlay o;
-      o.samples = built.samples; o.points = st.points;
-      o.clearBox = st.clearBox;
+      o.samples = built.samples; o.points = st.bridge.points;
+      o.clearBox = st.bridge.clearBox;
       o.activeHandle = st.activeHandle; o.hoverHandle = st.hoverHandle; o.activeBox = st.activeBox; o.hoverBox = st.hoverBox;
       o.cursor = st.cursor; o.uiAlpha = st.uiAlpha; o.scale = H / 720.0;
       app::drawFootbridgeOverlay(px.data(), int(W), int(H), st.cam, o);
