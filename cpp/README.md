@@ -104,10 +104,15 @@ The GPU runs the whole cycle without a CPU decision between passes.
 `coarseStart` selects the length of the initial coarse visit. `quarterStart` uses quarter resolution
 for the first part of that visit. An edit can start another visit of up to `coarseOnMove` updates,
 with shorter visits for small movements. Unsupported depths are skipped. The demo starts at half
-resolution and uses `followLoad` to move the design and displacement with the load. A cantilever
-moves in proportion to its distance from the fixed end, up to the loaded patch. Its free faces
-interpolate against empty space so a subcell move can pull material away. A deck's motion
-tapers toward the floor and uses the same cell-center boundary test as its mask.
+resolution.
+
+The demo enables `followLoad`, an optional geometric warm start. On a load edit it shifts the
+previous design and displacement before optimization resumes. A cantilever moves in proportion
+to its distance from the fixed end, up to the loaded patch. Deck motion tapers toward the floor.
+All scenes interpolate free material against empty space beyond the grid, so even a subcell move
+can pull it away from a face. Prescribed geometry is then reapplied. This changes the starting
+point and can affect the final shape. The objective stays the same. Leave `followLoad` off
+(the library default) to start each edit from the previous fields in place.
 
 On entry, store the fine field and the restriction of its free phase. On return, interpolate the
 **change** relative to that restriction. An unchanged coarse field gives a zero correction.

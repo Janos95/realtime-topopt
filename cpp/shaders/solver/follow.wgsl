@@ -57,16 +57,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     u += expand(v[i]) * wu.x * wu.y * wu.z;
   }
   if (all(g < n)) {
-    if (G.floor != 0u) {
-      // Keep the cell-center convention of the pad and ribbon masks.
-      let inside = all(c >= vec3f(-0.5)) && all(c < vec3f(n) - 0.5);
-      next[cell(g)] = select(0.0, sqrt(fraction), inside);
-    } else {
-      // Interpolate against empty space beyond the cantilever's free
-      // faces so even a subcell move can pull material away.
-      let cover = max(vec3f(0.0), 1.0 - abs(c - a));
-      next[cell(g)] = sqrt(fraction * cover.x * cover.y * cover.z);
-    }
+    // A free face can let go even on a subcell move. Interpolate the
+    // material fraction against zero outside the domain.
+    let cover = max(vec3f(0.0), 1.0 - abs(c - a));
+    next[cell(g)] = sqrt(fraction * cover.x * cover.y * cover.z);
   }
   let word = (g.z * (G.ny + 1u) + g.y) * ((G.nx + 8u) >> 3u) + (g.x >> 3u);
   let free = mask[word] >> (4u * (g.x & 7u));
