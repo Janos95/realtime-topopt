@@ -341,14 +341,15 @@ dump original
                 expected[(z*24+y)*40+x] = 1 if y < 21 else 0
     assert field("override.phi") == expected, "incorrect region precedence or edge mask"
 
-    # A fractional deck crosses a 32-bit mask boundary. The two boxes
-    # have faces exactly on cell centers. The last one restores free phase.
+    # A fractional deck and its clearance override a sleeve across a 32-bit
+    # mask boundary. Both box faces land on cell centers. The last restores free phase.
     session("""grid 64 64 16
 param designStep 0
 param phi0 0.375
 support 0 0 0 0 1 1
 load 0.75 0.5 0.5 0.08 -1 1
 init
+prim 5 1 0.5 0.5234375 0 0.5 0.5234375 0.25 0.03125 0.0078125 0 0 0
 prim 2 1 0 0.51953125 0.125 1 0.51953125 0.125 0.125 0.0625 2 0.046875 1
 prim 1 2 0.5 0.4921875 0 1 0.5078125 1 0 0 0 0 0
 prim 1 0 0.5 0.5078125 0 1 0.5234375 1 0 0 0 0 0
@@ -389,18 +390,25 @@ dump stronger
 param coarseStart 20
 param coarseOnMove 16
 support 0 0 0 0 1 1
-load 0.75 0.5 0.5 0.0625 0.25 1
-prim 3 1 1.5 0.5 0.34375 1.5 0.5 0.65625 0.125 0 0 0 0
+load 0.75 0.375 0.5 0.0625 0.25 1
+prim 5 1 1.5 0.5 0.34375 1.5 0.5 0.65625 0.1875 0.078125 0 0 0
 setprims 0 1
 init
 steps 1
-prim 3 1 1.5 0.5625 0.34375 1.5 0.5625 0.65625 0.125 0 0 0 0
+dump pin
+prim 5 1 1.5 0.5625 0.34375 1.5 0.5625 0.65625 0.1875 0.078125 0 0 0
 setprims 0 1
 dump wrist
-load 0.75 0.5625 0.5 0.0625 0.25 1
+load 0.75 0.4375 0.5 0.0625 0.25 1
 dump wristLoad
+steps 1
+dump shifted
 """)
     assert diagnostics("wrist").relaxation == diagnostics("wristLoad").relaxation > 0
+    for label, y in [("pin", 16), ("shifted", 18)]:
+        start = (16*32+y)*64 + 48
+        rim = field(label + ".phi")[start:start+6]
+        assert rim[0] == 0 and 0 < rim[2] < 1 and rim[4] > 0.99 and 0 < rim[5] < 1, rim
 
     # Moving a load half a cell across the deck splits the forces on
     # its two edges. Neither the slab nor the design below should move.

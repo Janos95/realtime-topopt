@@ -51,9 +51,9 @@ queue.Submit(...);                              // the host submits
 
 ### Prescribed regions and distributed loads
 
-Parts of the design can be prescribed: solid (phi = 1) or void (phi = 0) inside boxes, capsules, spheres and ribbons
-(flat strips between two points, with an optional void headroom above). A ribbon can carry the load: a total downward
-force spread evenly over the nodes of its top surface, instead of the load patch.
+Use boxes, capsules, spheres, sleeves and ribbons to prescribe solid or empty regions.
+A ribbon is a strip between two points with optional clearance above. It can carry a total
+downward force spread evenly over the nodes of its top surface.
 
 ```cpp
 std::vector<topopt::Primitive> prims;
@@ -73,9 +73,10 @@ With `planeF` present, `surfacePad` spans the whole plane. Moving the patch side
 deck in place. As the deck rises, the underside can pass through a cell, prescribing just the
 solid fraction and leaving the rest free to grow or lose material.
 
-The robot link uses cylinders cut from capsules to prescribe four mounting eyes and a wrist.
-Four patches clamp the rear faces. Moving the wrist also moves the bore and a downward force
-on its lower wall. These are idealized connection conditions for a single load case.
+The robot link has four mounting eyes joined by an open flange. Four patches clamp the rear
+faces. Each eye and the moving wrist use a Z-aligned sleeve with outer radius `r` and bore
+radius `t`. Fractional cell coverage smooths both round surfaces. Moving the wrist moves
+the bore and the downward force on its lower wall. The optimizer chooses the braces.
 
 ### One hierarchy for displacement and design
 
@@ -212,8 +213,8 @@ and then reconfigure CMake. Use `1` through `4` for scenes, `G` for grid size, `
 restart, `L` to switch the lighting and `Esc` to quit. Drag the background to orbit and scroll to zoom.
 
 Drag a colored arrow to move the load along one axis or a square to move within its plane.
-The green arrow points down toward the load. On the flat bridge drag the center dot across
-the deck, or drag the green arrow to change its height.
+The red arrow marked **F** shows the downward force. On the flat bridge drag the center dot
+across the deck, or drag **F** to change its height.
 On the footbridge, hover or click a white spline point or the orange clearance handle to reveal
 that handle's arrows and squares. Drag the point itself to move across the bridge. Click the
 background to hide the handles. The web page uses the same constraints.
@@ -279,9 +280,10 @@ captions. `--frame-hashes FILE` with `--k` produces fingerprints without ffmpeg.
 (+ `topopt_web.wasm`), the Emscripten build of `apps/web/main.cpp` and the library. `page.js` keeps the DOM side
 (controls, status, the gizmo and footbridge handles drawn on a 2D overlay); device, solver, renderer and the frame
 scheduler are C++. URL parameters: `?n=`, `?scene=base|corners|deck|footbridge`, `?k=`, `?budget=`, `?maxpix=`,
-`?look=classic`, `?readback=1`, `?orbit=1`. Both demos share the grid selector in `demo/display.js`.
-If a device is lost on first presentation, the page retries once with `?readback=1`, copying the GPU
-image to a regular canvas. Use `?readback=0` to test direct presentation without the retry.
+`?look=classic`, `?readback=1`, `?orbit=1`. Both demos share the grid selector and overlay sizing in `demo/display.js`.
+The 3D render size is set when a scene starts or restarts. The 2D image uses one pixel per cell.
+Resizing the browser scales the image and redraws the controls at screen resolution.
+`?readback=1` is an explicit testing option for headless browsers without a GPU swap chain.
 
 ```sh
 cpp/tools/fetch_deps.sh emscripten

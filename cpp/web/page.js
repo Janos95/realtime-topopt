@@ -2,8 +2,8 @@
 // a 2D overlay canvas).
 // The optimizer, the renderer and the frame scheduler are the C++ library in topopt_web.wasm (cpp/apps/web/main.cpp,
 // built by cpp/tools/build_web.sh); every frame shows the optimizer's current iterate.
-import createTopopt from './topopt_web.js?v=fas';
-import { $, qs, gridPicker, noWebGPU, READBACK, retryDisplay } from '../../demo/display.js';
+import createTopopt from './topopt_web.js?v=link';
+import { $, qs, gridPicker, watchOverlay, noWebGPU, READBACK } from '../../demo/display.js?v=link';
 
 // The 512×256×256 grid uses about 4 GB. Start smaller on phones.
 const defaultNY = matchMedia('(max-width: 760px) and (pointer: coarse)').matches ? 128 : 256;
@@ -16,10 +16,10 @@ gridPicker('n', NY, [64, 128, 192, 256]);
 const MANUAL_K = qs.has('k') ? Math.max(0.1, Math.min(16, +qs.get('k') || 1)) : -1;
 const TARGET_MS = +qs.get('budget'), MAXPIX = +(qs.get('maxpix') || 1.0e6);
 
-const msg = $('msg'), canvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
+const msg = $('msg'), canvas = $('gpu'), overlay = $('overlay');
 let M = null, SCENES = [], sceneIndex = 0, statusPtr = 0;
-let running = true, busy = true, failed = false, started = false;
-let W = 0, H = 0, ctx2d = null, startT = 0;
+let running = true, busy = true, failed = false;
+let ctx2d = null, startT = 0;
 const cam = { az: 0.75, el: 0.36, dist: 3.1, fov: 32, target: null };
 let autoOrbit = qs.get('orbit') === '1', lastT = performance.now();
 // load (standard scenes) or footbridge state (spline control points, clearance box; owned by the module)
@@ -35,7 +35,7 @@ const refreshFB = () => { fb = JSON.parse(M.UTF8ToString(M._tp_fb_json())); };
 
 async function init() {
   if (!navigator.gpu) return noWebGPU();
-  M = await createTopopt({ locateFile: (name, base) => base + name + '?v=fas' });
+  M = await createTopopt({ locateFile: (name, base) => base + name + '?v=link' });
   SCENES = JSON.parse(M.UTF8ToString(M._tp_scenes_json()));
   sceneSel.replaceChildren(...SCENES.map(s => new Option(s.name, s.key)));
   sceneIndex = SCENES.findIndex(s => s.key === qs.get('scene'));
@@ -49,17 +49,16 @@ async function init() {
     else if (kind === 'unavailable') noWebGPU();
     else if (kind === 'error') fail(text);
     else if (kind === 'lost') {
-      if (!busy && !readStatus().fps && retryDisplay()) return;
       fail('GPU device lost: ' + text + (NY >= 192 ? ' Try a smaller grid from the Grid selector.' : ''));
     }
     else if (kind === 'gpuerror') {
       console.error('GPU error:', text);
       if (busy && !failed) fail(`Could not allocate the ${NX}×${NY}×${NZ} grid on this GPU. Try a smaller grid from the Grid selector.`);
     } else if (kind === 'device') { // the solver exists: size the renderer, set up the first scene
-      resize();
-      new ResizeObserver(() => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); }).observe(stage);
+      watchOverlay(overlay, drawGizmo);
       startScene(sceneIndex);
-      if (!started) { started = true; requestAnimationFrame(loop); setInterval(() => { M._tp_request_stats(); showStatus(); }, 500); }
+      requestAnimationFrame(loop);
+      setInterval(() => { M._tp_request_stats(); showStatus(); }, 500);
     } else if (kind === 'ready') {
       if (failed) return;
       msg.style.display = 'none'; busy = false; overlayDirty = true; startT = performance.now();
@@ -78,38 +77,24 @@ function startScene(i) {
   const sc = SCENES[i];
   $('sceneHelp').textContent = {
     footbridge: 'Drag a white point to bend the deck. Slide the orange box under the bridge to leave room for a boat.',
-    deck: 'Drag the center dot over a pier and back to the middle. Use the green arrow to raise or lower the deck.',
-    base: 'The four mounts on the left are fixed. Drag the wrist to change the reach of the arm. The green arrow shows the force on the pin.',
-    corners: 'Pull the load towards a corner and watch the diagonal braces change.',
+    deck: 'Drag the center dot over a pier and back to the middle. Drag the red force arrow to raise or lower the deck.',
+    base: 'Drag the wrist to change the reach of the arm. The red arrow shows the force on the pin.',
+    corners: 'Pull the load toward a corner and watch the diagonal braces change. The red arrow shows the applied force.',
   }[sc.key];
   resetPointer();
   selected = -1;
   load = sc.footbridge ? null : { ...sc.load };
   if (load && load.wz < 0) delete load.wz;
   Object.assign(cam, sc.cam, { target: sc.cam.target ? [...sc.cam.target] : null });
-  M._tp_start_scene(i);
+  // The 3D stage is always 16:9. Pick the ray budget once per scene.
+  // CSS can then scale the image without discarding the GPU surface.
+  const scale = Math.min(1, Math.sqrt(MAXPIX / (overlay.width * overlay.height)));
+  const w = Math.max(64, Math.round(overlay.width * scale)), h = Math.max(36, Math.round(overlay.height * scale));
+  if (READBACK) { canvas.width = w; canvas.height = h; }
+  M._tp_start_scene(i, w, h);
   pushCamera();
   fb = null;
   if (sc.footbridge) refreshFB();
-}
-
-function resize() {
-  const r = overlay.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
-  let w = Math.max(64, Math.round(r.width * dpr)), h = Math.max(36, Math.round(r.height * dpr));
-  // the ray marcher's cost scales with pixels (and is highest while the early design is still gray), so the internal
-  // resolution is capped at ~1 megapixel (?maxpix=) and the canvas is upscaled; on a 2x display this keeps rendering
-  // at a quarter of the cost
-  const s = Math.min(1, Math.sqrt(MAXPIX / (w * h))); w = Math.round(w * s); h = Math.round(h * s);
-  // Assigning even the same canvas size erases the current controls.
-  const ow = Math.round(r.width * dpr), oh = Math.round(r.height * dpr);
-  if (ow !== overlay.width || oh !== overlay.height) {
-    overlay.width = ow; overlay.height = oh;
-    overlayDirty = true;
-  }
-  if (w === W && h === H) return;
-  W = w; H = h;
-  canvas.width = W; canvas.height = H;
-  M._tp_resize(W, H);
 }
 
 function loop(t) {
@@ -165,6 +150,7 @@ const loadPoint = () => [load.cx * Lx, load.cy, load.cz * Lz];
 
 // ---- load gizmo (standard scenes) and the footbridge's spline and clearance-box handles
 const COLORS = ['#d0453c', '#3a9a4a', '#2a78d6'];
+const LOAD_COLORS = ['#53647a', '#d7392f', COLORS[2]];
 const PLANE_COLORS = ['#12919c', '#9157bd', '#d18c0d']; // YZ, XZ, XY
 let drag = null, hover = null, selected = -1; // selected bridge point owns the one visible set of controls
 
@@ -178,7 +164,7 @@ function gizmoGeom(B) {
   if (!ptr) return null;
   const v = M.HEAPF64; // app::DragGizmo: center and size, three arrows, three plane squares
   const c = [v[ptr], v[ptr + 1], v[ptr + 2]];
-  const axes = COLORS.map((color, index) => {
+  const axes = (fb ? COLORS : LOAD_COLORS).map((color, index) => {
     const i = ptr + 4 + 5 * index;
     return { index, color, ux: v[i], uy: v[i+1], vis: v[i+2], tip: [v[i+3], v[i+4]] };
   });
@@ -254,7 +240,7 @@ function drawFootbridgeUI(g, B) {
   for (const h of fbHandles(B).sort((a, b) => depth(b) - depth(a))) drawSphereHandle(g, h, marker);
 }
 function drawControls(g, G, B) {
-  const active = (drag || hover)?.axis, s = Math.min(1, G.size / 28);
+  const active = (drag || hover)?.axis, s = Math.min(1, G.size / (fb ? 28 : 40));
   g.lineCap = 'round'; g.lineJoin = 'round';
   for (const p of G.planes) {
     if (!p.vis) continue;
@@ -272,17 +258,26 @@ function drawControls(g, G, B) {
   for (const a of G.axes.sort((p, q) => order(p) - order(q))) {
     const on = active === a.index || (active >= 4 && active - 4 !== a.index);
     if (!on && a.vis < 0.3) continue;
-    g.globalAlpha = on ? 1 : a.vis * (active >= 4 ? 0.45 : 1);
-    // On a patch load the green handle points down at the load.
-    const { ux, uy } = a, inner = [G.c[0] + ux * 10 * s, G.c[1] + uy * 10 * s];
+    // The vertical handle doubles as the downward force arrow.
     const force = load && a.index === 1;
+    g.globalAlpha = on ? 1 : a.vis * (active >= 4 && !force ? 0.45 : 1);
+    const { ux, uy } = a, inner = [G.c[0] + ux * 10 * s, G.c[1] + uy * 10 * s];
     const [tip, tail] = force ? [inner, a.tip] : [a.tip, inner];
-    const len = Math.min(12 * s, G.size / 3) * (force ? -1 : 1), base = [tip[0] - ux * len, tip[1] - uy * len];
+    const len = Math.min((force ? 17 : 12) * s, G.size / 3) * (force ? -1 : 1);
+    const base = [tip[0] - ux * len, tip[1] - uy * len];
     const w = (on ? 0.625 : 0.5) * len, shaft = () => { g.beginPath(); g.moveTo(...tail); g.lineTo(...base); };
     const head = () => { g.beginPath(); g.moveTo(...tip); g.lineTo(base[0] - uy * w, base[1] + ux * w); g.lineTo(base[0] + uy * w, base[1] - ux * w); g.closePath(); };
-    g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = (on ? 7 : 6) * s; shaft(); g.stroke(); head(); g.stroke();
-    g.strokeStyle = g.fillStyle = a.color; g.lineWidth = (on ? 4 : 3) * s; shaft(); g.stroke(); head(); g.fill();
+    const width = (force ? 4.5 : 3) + (on ? 1 : 0);
+    g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = (width + 3) * s; shaft(); g.stroke(); head(); g.stroke();
+    g.strokeStyle = g.fillStyle = a.color;
+    g.lineWidth = width * s; shaft(); g.stroke(); head(); g.fill();
     g.font = '600 11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    if (force) {
+      g.beginPath(); g.arc(...tail, 9.5 * s, 0, 2 * Math.PI);
+      g.strokeStyle = 'white'; g.lineWidth = 3 * s; g.stroke(); g.fill();
+      g.fillStyle = 'white'; g.font = `bold ${14 * s}px sans-serif`; g.fillText('F', ...tail);
+      continue;
+    }
     const x = a.tip[0] + ux * 10, y = a.tip[1] + uy * 10;
     if (G.size >= 48 && x >= 6 && y >= 6 && x < B.W - 6 && y < B.H - 6) g.fillText('xyz'[a.index], x, y);
   }

@@ -1,0 +1,48 @@
+:root {
+  --bg: #fcfcfb; --surface: #ffffff; --ink: #0b0b0b; --ink2: #52514e; --muted: #8c8b86; --line: #e2e1dc;
+  --accent: #2a78d6; --accent-ink: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #141413; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --muted: #8c8b86; --line: #33322f; --accent: #3987e5; }
+}
+:root[data-theme="dark"] { --bg: #141413; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --muted: #8c8b86; --line: #33322f; --accent: #3987e5; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 32px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 14px; }
+nav { display: flex; }
+nav a { display: block; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px 0 0 6px; text-decoration: none; font-weight: 600; }
+nav a + a { margin-left: -1px; border-radius: 0 6px 6px 0; }
+nav [aria-current] { color: white; border-color: var(--accent); background: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+.stage { position: relative; width: 100%; aspect-ratio: 2 / 1; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #fcfcfb; touch-action: none; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.volume .stage { aspect-ratio: 16 / 9; background: #f4f4f2; }
+#overlay { cursor: grab; user-select: none; }
+#overlay.dragging { cursor: grabbing; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 14px; }
+button { font: inherit; font-weight: 600; padding: 7px 18px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); cursor: pointer; min-width: 96px; }
+button.paused, button.secondary { background: transparent; color: var(--accent); }
+label { display: flex; align-items: center; gap: 10px; color: var(--ink2); }
+input[type=range] { width: 180px; accent-color: var(--accent); }
+select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+output { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 3.5em; }
+.status { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.hint { position: absolute; left: 0; top: 0; pointer-events: none; transition: opacity .4s; }
+.hint.gone { opacity: 0; }
+.hint .ring { position: absolute; left: -22px; top: -22px; width: 44px; height: 44px; border-radius: 50%; border: 2px solid #e34948; animation: hintpulse 1.6s ease-out infinite; }
+.hint .tag { position: absolute; left: 0; bottom: var(--off, 30px); transform: translateX(-50%); white-space: nowrap; background: #1d1d1f; color: #fff; font-size: 13px; font-weight: 600; padding: 5px 10px; border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.18); animation: hintnudge 1.6s ease-in-out infinite; }
+.hint .tag::after { content: ""; position: absolute; left: 50%; bottom: -5px; margin-left: -5px; border: 5px solid transparent; border-bottom: 0; border-top-color: #1d1d1f; }
+@keyframes hintpulse { 0% { transform: scale(.6); opacity: .9; } 100% { transform: scale(1.6); opacity: 0; } }
+@keyframes hintnudge { 0%, 100% { margin-bottom: 0; } 50% { margin-bottom: 5px; } }
+@media (prefers-reduced-motion: reduce) { .hint .ring, .hint .tag { animation: none; } }
+.msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #52514e; background: #fcfcfb; }
+.note { color: var(--ink2); max-width: 760px; margin: 12px 0; }
+.unavailable .controls, .unavailable .note { display: none; }
+.unavailable .stage { touch-action: auto; }
+.explain { max-width: 760px; margin: 24px 0 0; border-top: 1px solid var(--line); padding-top: 8px; color: var(--ink2); }
+.explain h2 { font-size: 16px; font-weight: 600; color: var(--ink); margin: 22px 0 6px; }
+.explain p { margin: 8px 0; }
+a { color: var(--accent); }
+@media (max-width: 640px) { .status { margin-left: 0; width: 100%; } input[type=range] { width: 130px; } }

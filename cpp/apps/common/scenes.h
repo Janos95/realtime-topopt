@@ -87,18 +87,17 @@ inline void Scene::applyLoad(topopt::Solver& solver, topopt::Load ld) const {
     const auto g = solver.grid();
     const double x = ld.cx * g.lx(), y = ld.cy, z = ld.cz * g.lz(), depth = g.lz();
     const double half = (ld.wz / 2 + 0.012) * depth;
-    // Cut the fork and the two flat faces of the wrist from round stock.
-    // Through bores stay open even when a new brace grows across the pin.
+    // The four mounting eyes share an open flange. Keep both ends of
+    // the moving wrist clear so the pin can pass through the whole link.
     const P parts[] = {
-        {Capsule, Solid, {0.12, 0.17, 0}, {0.12, 0.17, depth}, 0.15},
-        {Capsule, Solid, {0.12, 0.83, 0}, {0.12, 0.83, depth}, 0.15},
-        {Box, Void, {0, 0, 0.175 * depth}, {0.30, 1, 0.825 * depth}},
-        {Capsule, Void, {0.12, 0.17, 0}, {0.12, 0.17, depth}, 0.085},
-        {Capsule, Void, {0.12, 0.83, 0}, {0.12, 0.83, depth}, 0.085},
-        {Capsule, Solid, {x, y, z - half}, {x, y, z + half}, 0.156},
+        {Box, Solid, {0, 0.17, 0}, {0.10, 0.83, depth}},
+        {Sleeve, Solid, {0.12, 0.17, 0}, {0.12, 0.17, depth}, 0.15, 0.082},
+        {Sleeve, Solid, {0.12, 0.83, 0}, {0.12, 0.83, depth}, 0.15, 0.082},
+        {Box, Void, {0.034, 0, 0.175 * depth}, {0.30, 1, 0.825 * depth}},
+        {Box, Void, {0, 0.31, 0.17 * depth}, {0.30, 0.69, 0.83 * depth}},
+        {Sleeve, Solid, {x, y, z - half}, {x, y, z + half}, 0.156, 0.085},
         {Box, Void, {x - 0.166, y - 0.166, 0}, {g.lx(), y + 0.166, z - half}},
-        {Box, Void, {x - 0.166, y - 0.166, z + half}, {g.lx(), y + 0.166, depth}},
-        {Capsule, Void, {x, y, 0}, {x, y, depth}, 0.085}};
+        {Box, Void, {x - 0.166, y - 0.166, z + half}, {g.lx(), y + 0.166, depth}}};
     solver.setPrimitives(parts, {.ribbonLoad = false});
     ld.cy -= 0.11;  // downward load on the lower wall of the wrist
   }

@@ -39,11 +39,10 @@ struct WebApp {
   topopt::Grid grid;
   std::unique_ptr<topopt::Solver> solver;
   std::unique_ptr<topopt::Renderer> renderer;
-  uint32_t W = 0, H = 0;
   const app::Scene* scene = nullptr;
   topopt::Camera cam;
   topopt::Load load;
-  bool pendingLoad = false, needVolume = true, viewDirty = true, running = true, busy = true, announced = false;
+  bool pendingLoad = false, needVolume = true, viewDirty = true, running = true, busy = true;
   bool pendingFB = false, fbHighlight = false;
   std::optional<app::FootbridgeState> fb;
   // updates per frame from the GPU time of the previous frames (common/schedule.h; see the page notes in 3d.html)
@@ -65,15 +64,15 @@ void fail(const std::string& text) {
 }
 std::string str(wgpu::StringView s) { return s.data ? std::string(s.data, s.length == WGPU_STRLEN ? std::strlen(s.data) : s.length) : std::string(); }
 
-void createRenderer() {
+void createRenderer(uint32_t w, uint32_t h) {
   topopt::RendererOptions ro;
-  ro.width = A->W; ro.height = A->H;
+  ro.width = w; ro.height = h;
   ro.look = A->classic ? topopt::RendererOptions::Look::Classic : topopt::RendererOptions::Look::Studio;
   A->renderer = std::make_unique<topopt::Renderer>(A->device, A->grid, A->solver->phi(), ro);
   A->needVolume = true; A->viewDirty = true;
   if (A->readback) {
     wgpu::BufferDescriptor bd;
-    bd.size = uint64_t(A->W) * A->H * 4;
+    bd.size = uint64_t(w) * h * 4;
     bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
     A->rb = A->device.CreateBuffer(&bd);
     A->rbState = std::make_shared<int>(0);
@@ -81,7 +80,7 @@ void createRenderer() {
     wgpu::SurfaceConfiguration cfg;
     cfg.device = A->device;
     cfg.format = A->format;
-    cfg.width = A->W; cfg.height = A->H;
+    cfg.width = w; cfg.height = h;
     cfg.alphaMode = wgpu::CompositeAlphaMode::Opaque;
     A->surface.Configure(&cfg);
   }
@@ -111,13 +110,14 @@ void onDevice() {
   }
 }
 
-void startScene(const app::Scene* sc) {
+void startScene(const app::Scene* sc, uint32_t w, uint32_t h) {
   WebApp& a = *A;
-  a.busy = true; a.announced = false;
+  a.busy = true;
   a.sceneId++;
   a.scene = sc;
   tp_event("message", "Setting up the scene\xE2\x80\xA6");
   try {
+    if (!a.renderer || w != a.renderer->width() || h != a.renderer->height()) createRenderer(w, h);
     a.pendingLoad = false; a.pendingFB = false; a.fbHighlight = false;
     app::startScene(*a.solver, *sc, a.load, a.fb);
     a.cam = sc->cam;
@@ -135,14 +135,13 @@ void frame(double now, bool dragging) {
   a.instance.ProcessEvents();
   a.solver->update();
   if (a.timer) a.timer->collect(a.sched);
-  if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
+  if (a.busy && a.solver->ready()) {
     a.sched.restart();
     a.busy = false;
     a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now;
-    if (!a.announced) { a.announced = true; tp_event("ready", a.scene->key.c_str()); }
-    return;
+    tp_event("ready", a.scene->key.c_str());
   }
-  if (a.busy || !a.renderer || a.inflight >= 2) return;
+  if (a.busy || a.inflight >= 2) return;
   const bool hasPendingFB = a.fb && a.pendingFB;
   if (!a.running && !a.viewDirty && !a.pendingLoad && !hasPendingFB) return;
   // Acquire the output before advancing the solver. If a resize leaves no
@@ -173,7 +172,7 @@ void frame(double now, bool dragging) {
   const bool volume = kUsed > 0 || a.needVolume;
   if (a.readback) {
     a.renderer->encode(enc, volume);
-    enc.CopyBufferToBuffer(a.renderer->output(), 0, a.rb, 0, uint64_t(a.W) * a.H * 4);
+    enc.CopyBufferToBuffer(a.renderer->output(), 0, a.rb, 0, a.rb.GetSize());
   } else {
     a.renderer->encodeTo(enc, st.texture.CreateView(), a.format, volume);
   }
@@ -186,8 +185,8 @@ void frame(double now, bool dragging) {
     *a.rbState = 1;
     std::shared_ptr<int> st = a.rbState;
     const wgpu::Buffer rb = a.rb;
-    const uint32_t w = a.W, h = a.H;
-    rb.MapAsync(wgpu::MapMode::Read, 0, uint64_t(w) * h * 4, wgpu::CallbackMode::AllowSpontaneous, [st, rb, w, h](wgpu::MapAsyncStatus s, wgpu::StringView) {
+    const uint32_t w = a.renderer->width(), h = a.renderer->height();
+    rb.MapAsync(wgpu::MapMode::Read, 0, rb.GetSize(), wgpu::CallbackMode::AllowSpontaneous, [st, rb, w, h](wgpu::MapAsyncStatus s, wgpu::StringView) {
       if (s == wgpu::MapAsyncStatus::Success) {
         const uint8_t* p = static_cast<const uint8_t*>(rb.GetConstMappedRange(0, uint64_t(w) * h * 4));
         if (p) tp_present_pixels(p, int(w), int(h));
@@ -264,15 +263,8 @@ EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int clas
   });
 }
 
-EMSCRIPTEN_KEEPALIVE void tp_start_scene(int index) {
-  if (A && A->solver && !A->failed) startScene(&app::scenes()[size_t(std::clamp(index, 0, int(app::scenes().size()) - 1))]);
-}
-// internal image size (the page caps it at ~1 megapixel and scales the canvas with CSS)
-EMSCRIPTEN_KEEPALIVE void tp_resize(int w, int h) {
-  if (!A || !A->solver || A->failed) return;
-  if (A->renderer && A->W == uint32_t(w) && A->H == uint32_t(h)) return;
-  A->W = uint32_t(w); A->H = uint32_t(h);
-  try { createRenderer(); } catch (const std::exception& e) { fail(std::string("Error: ") + e.what()); }
+EMSCRIPTEN_KEEPALIVE void tp_start_scene(int index, uint32_t w, uint32_t h) {
+  if (A && A->solver && !A->failed) startScene(&app::scenes()[size_t(std::clamp(index, 0, int(app::scenes().size()) - 1))], w, h);
 }
 EMSCRIPTEN_KEEPALIVE void tp_set_camera(double az, double el, double dist, double fov, int hasTarget, double tx, double ty, double tz) {
   if (!A) return;

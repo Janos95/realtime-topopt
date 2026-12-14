@@ -72,16 +72,17 @@ struct SolverParams {
   bool deferShow = false;  // batch several updates before encodeShow()
 };
 
-// A prescribed region of the design, in domain units (height 1). Solid regions are held at phi = 1, void regions at
-// phi = 0; later primitives in the list win over earlier ones, ribbons take the role of the nearest segment.
+// A prescribed region in domain units (height 1). Void is phi = 0, solid is phi = 1,
+// with fractional coverage on ribbons and sleeves. Later primitives override earlier
+// ones. Ribbons take the role of the nearest segment.
 struct Primitive {
-  enum class Kind : uint32_t { Box = 1, Ribbon = 2, Capsule = 3, Sphere = 4 };
+  enum class Kind : uint32_t { Box = 1, Ribbon = 2, Capsule = 3, Sphere = 4, Sleeve = 5 };
   enum class Role : uint32_t { Free = 0, Solid = 1, Void = 2 };
   Kind kind = Kind::Box;
   Role role = Role::Solid;
   std::array<double, 3> a{}, b{};  // box: min and max corner; ribbon and capsule: the two ends; sphere: centre a
-  double r = 0;                    // ribbon: half width; capsule, sphere: radius
-  double t = 0;                    // ribbon: thickness, downwards from its top surface
+  double r = 0;                    // ribbon: half width, otherwise outer radius
+  double t = 0;                    // ribbon thickness or bore radius of a Z-aligned sleeve (a.xy, a.z to b.z)
   uint32_t flags = 0;              // kLoaded: the ribbon's top surface carries the distributed load
   double headroom = 0;             // ribbon: height of the space above it that is kept void ...
   double headroomWidthFrac = 0;    // ... and its width relative to the ribbon's

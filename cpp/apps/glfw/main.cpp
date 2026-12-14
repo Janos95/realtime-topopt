@@ -397,6 +397,7 @@ struct App {
 
   // ---- shared controls for the load and the selected bridge point
   static constexpr Color axisColors[3] = {{0.82f, 0.27f, 0.24f, 1}, {0.23f, 0.60f, 0.29f, 1}, {0.16f, 0.47f, 0.84f, 1}};
+  static constexpr Color loadColors[3] = {{0.33f, 0.39f, 0.48f, 1}, {0.84f, 0.22f, 0.18f, 1}, axisColors[2]};
   static constexpr Color planeColors[3] = {{0.07f, 0.57f, 0.61f, 1}, {0.57f, 0.34f, 0.74f, 1}, {0.82f, 0.55f, 0.05f, 1}};
   using Gizmo = app::DragGizmo;
   using Axis = Gizmo::Axis;
@@ -449,7 +450,7 @@ struct App {
     }
   }
   void drawControls(Shapes& sh, const Gizmo& G) const {
-    const double s = std::min(ui(), G.size / 28);
+    const double s = std::min(ui(), G.size / (fb ? 28 : 40));
     const int active = drag.handle == idle ? (hover < 0 ? -1 : hoverMode) : drag.axis;
     for (int n = 0; n < 3; n++) {
       const auto& p = G.planes[n];
@@ -473,21 +474,32 @@ struct App {
         const Axis& ax = G.axes[a];
         const bool on = active == a || (active >= 4 && active - 4 != a);
         if (!on && ax.vis < 0.3) continue;
-        const double head = std::min(12 * s, G.size / 3), w = (on ? 0.625 : 0.5) * head, lw = (on ? 4 : 3) * s;
         // The vertical handle doubles as the downward force arrow.
+        const bool force = !fb && a == 1;
+        const double head = std::min((force ? 17 : 12) * s, G.size / 3), w = (on ? 0.625 : 0.5) * head;
+        const double lw = ((force ? 4.5 : 3) + (on ? 1 : 0)) * s;
         double sx = G.cx + ax.ux * 10 * s, sy = G.cy + ax.uy * 10 * s;
         double tx = ax.tipX, ty = ax.tipY, ux = ax.ux, uy = ax.uy;
-        if (!fb && a == 1) {
+        if (force) {
           std::swap(sx, tx); std::swap(sy, ty);
           ux = -ux; uy = -uy;
         }
         const double bx = tx - ux * head, by = ty - uy * head;
-        Color c = pass == 0 ? Color{1, 1, 1, 0.9f} : axisColors[a];
-        if (!on) c.a *= float(ax.vis) * (active >= 4 ? 0.45f : 1);
+        Color c = pass ? (fb ? axisColors : loadColors)[a] : Color{1, 1, 1, 0.9f};
+        if (!on) c.a *= float(ax.vis) * (active >= 4 && !force ? 0.45f : 1);
         const double grow = pass == 0 ? 1.5 * s : 0;
         sh.line(sx, sy, bx, by, lw + 2 * grow, c);
         sh.tri(tx + ux * grow * 2, ty + uy * grow * 2, bx - uy * (w + grow) - ux * grow, by + ux * (w + grow) - uy * grow,
                bx + uy * (w + grow) - ux * grow, by - ux * (w + grow) - uy * grow, c);
+        if (force) {
+          sh.disc(sx, sy, 9.5 * s + grow, c);
+          if (pass) {
+            const Color ink{1, 1, 1, c.a};
+            sh.line(sx - 2.5*s, sy - 5*s, sx - 2.5*s, sy + 5*s, 2*s, ink);
+            sh.line(sx - 3*s, sy - 4*s, sx + 3.5*s, sy - 4*s, 2*s, ink);
+            sh.line(sx - 3*s, sy, sx + 2.5*s, sy, 2*s, ink);
+          }
+        }
       }
     }
   }

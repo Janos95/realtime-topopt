@@ -204,7 +204,7 @@ DragGizmo dragGizmo(const topopt::Projection& B, const Vec3& p, const Vec3& orig
   Vec3 q;
   if (!B.project(p, q)) return g;
   g.cx = q[0]; g.cy = q[1]; g.depth = q[2];
-  g.size = bridge ? std::clamp(0.11 * B.H, 18 * s, 62 * s) : std::clamp(0.22 * B.H, 34 * s, 78 * s);
+  g.size = bridge ? std::clamp(0.11 * B.H, 18 * s, 62 * s) : std::clamp(0.20 * B.H, 30 * s, 78 * s);
   // While dragging, translate the whole control without rotating it away from the grab.
   if (origin != p && !B.project(origin, q)) return {};
   for (int i = 0; i < 3; i++) {

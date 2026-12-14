@@ -9,7 +9,7 @@ import path from 'path';
 import { chromium } from 'playwright';
 const ROOT = new URL('../../', import.meta.url).pathname;
 const n = process.argv[2] || '64', shots = process.argv[3] || null;
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
+const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 const server = http.createServer((req, res) => {
   const file = path.join(ROOT, new URL(req.url, 'http://x').pathname);
   if (!file.startsWith(ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end(); }
@@ -104,7 +104,7 @@ for (const [i, key] of ['footbridge', 'base', 'deck', 'corners', 'footbridge'].e
       await page.waitForFunction(elapsed => window.__demo.elapsed > elapsed, paused.elapsed);
       if ((await demo()).encoded !== paused.encoded) problems.push('deck: solver advanced while paused');
       await page.click('#toggle');
-    } else await dragBy(x, y, 0, 60);
+    } else await dragBy(...g.tips.y, 0, 60);  // grab the F badge itself
     const d1 = await demo();
     if (d1.load.cy === d0.load.cy || d1.load.cx !== d0.load.cx || d1.load.cz !== d0.load.cz)
       problems.push(`${key}: expected motion along Y only`);

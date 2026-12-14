@@ -1,6 +1,6 @@
 // Interactive 2D phase-field topology optimization on a single grid, all on WebGPU.
 import { SingleLevel } from '../src/multilevel.js';
-import { $, qs, gridPicker, noWebGPU, READBACK, retryDisplay } from './display.js';
+import { $, qs, gridPicker, watchOverlay, noWebGPU, READBACK } from './display.js?v=link';
 
 const NY = Math.max(128, Math.min(2048, Math.round(+qs.get('ny')) || 512)), NX = 2 * NY;
 gridPicker('ny', NY, [256, 512, 1024]);
@@ -10,14 +10,15 @@ const load = { cx: 0.92, cy: 0.5, w: +$('width').value, F: 1 };
 const G_HI = 0.05, G_LO = 0.0002;
 const gammaOf = t => G_HI * (G_LO / G_HI) ** t;
 if (qs.get('gamma')) $('detail').value = Math.log(+qs.get('gamma') / G_HI) / Math.log(G_LO / G_HI);
-let running = true, solver, device, ctx, pipeline, bindGroup, viewU;
+let running = true, solver, device, ctx, pipeline, bindGroup;
 let pendingLoad = true, inflight = 0, frames = 0, fpsT0 = performance.now(), fps = 0, volFrac = null;
 // adaptive updates/frame targeting ~10.5–12.8 ms GPU/frame; ?k= overrides manually
 const MANUAL_K = qs.has('k') ? Math.max(1, Math.min(12, +qs.get('k') || 2)) : null;
 const ADAPT = { upMs: 10.5, dnMs: 12.8, panicMs: 15.0, minK: 1, maxK: 10 };
 let gpuEma = null, adaptCool = 8, adaptWarm = 4, blockedK = Infinity, blockedAtMs = 0;
 // ?readback=1: render offscreen and blit through a 2D canvas (for headless browsers without a GPU swap chain)
-let rbTex, rbBuf, rbBusy = false, rbW = 0, rbH = 0;
+const bytesPerRow = Math.ceil(NX * 4 / 256) * 256;
+let rbTex, rbBuf, rbBusy = false;
 
 function fail(text) { msg.textContent = text; msg.style.display = 'grid'; }
 
@@ -33,13 +34,17 @@ async function init() {
       maxComputeWorkgroupStorageSize: Math.min(L.maxComputeWorkgroupStorageSize, 32768),
     },
   });
-  device.lost.then(i => {
-    if (pipeline && !fps && !frames && retryDisplay()) return;
-    fail('GPU device lost: ' + i.message);
-  });
+  device.lost.then(i => fail('GPU device lost: ' + i.message));
   const format = READBACK ? 'rgba8unorm' : navigator.gpu.getPreferredCanvasFormat();
-  if (READBACK) ctx = gpuCanvas.getContext('2d');
-  else { ctx = gpuCanvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
+  gpuCanvas.width = NX; gpuCanvas.height = NY;
+  if (READBACK) {
+    ctx = gpuCanvas.getContext('2d');
+    rbTex = device.createTexture({ size: [NX, NY], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    rbBuf = device.createBuffer({ size: bytesPerRow * NY, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  } else {
+    ctx = gpuCanvas.getContext('webgpu');
+    ctx.configure({ device, format, alphaMode: 'opaque' });
+  }
 
   msg.textContent = 'Setting up the solver…';
   // design updates per frame: starts at 2 and adapts to GPU headroom (~10–12 ms/frame); ?k= overrides manually.
@@ -48,47 +53,31 @@ async function init() {
   solver = new SingleLevel(device, NX, NY, { updates: MANUAL_K ?? 2, opts: { volPenalty: 3, rebuildEvery: 4, gamma: gammaOf(+$('detail').value) } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
-  // render: bilinear lookup of the fine phase field, drawn as ink on paper
-  viewU = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  // One pixel per cell, with the vertical axis flipped for the screen.
   const module = device.createShaderModule({ code: `
-struct V { w: f32, h: f32, nx: f32, ny: f32 };
-@group(0) @binding(0) var<uniform> v: V;
-@group(0) @binding(1) var<storage, read> phi: array<f32>;
+@group(0) @binding(0) var<storage, read> phi: array<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   let p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
   return vec4f(p[i], 0.0, 1.0);
 }
-fn at(x: i32, y: i32) -> f32 {
-  let cx = clamp(x, 0, i32(v.nx) - 1); let cy = clamp(y, 0, i32(v.ny) - 1);
-  return phi[u32(cy) * u32(v.nx) + u32(cx)];
-}
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let X = pos.x / v.w * v.nx - 0.5;
-  let Y = (1.0 - pos.y / v.h) * v.ny - 0.5;
-  let x0 = i32(floor(X)); let y0 = i32(floor(Y)); let tx = X - floor(X); let ty = Y - floor(Y);
-  let a = mix(mix(at(x0, y0), at(x0 + 1, y0), tx), mix(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx), ty);
-  let t = clamp(a, 0.0, 1.0);
+  let i = (${NY - 1}u - u32(pos.y)) * ${NX}u + u32(pos.x);
+  let t = saturate(phi[i]);
   let paper = vec3f(0.988, 0.988, 0.984); let ink = vec3f(0.11, 0.11, 0.13);
   return vec4f(mix(paper, ink, t), 1.0);
 }` });
   pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
-  bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: viewU } }, { binding: 1, resource: { buffer: solver.fine.phi } }] });
+  bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: solver.fine.phi } }] });
 
-  resize();
-  new ResizeObserver(resize).observe(stage);
+  watchOverlay(overlay, () => {
+    drawOverlay();
+    if (!$('hint').classList.contains('gone')) placeHint();
+  });
   msg.style.display = 'none';
   $('hint').classList.remove('gone'); placeHint();
   $('toggle').disabled = false;
   requestAnimationFrame(loop);
   setInterval(readStats, 500);
-}
-
-function resize() {
-  const r = stage.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
-  for (const c of [gpuCanvas, overlay]) { c.width = Math.max(1, Math.round(r.width * dpr)); c.height = Math.max(1, Math.round(r.height * dpr)); }
-  if (device) device.queue.writeBuffer(viewU, 0, new Float32Array([gpuCanvas.width, gpuCanvas.height, NX, NY]));
-  drawOverlay();
-  if (!$('hint').classList.contains('gone')) placeHint();
 }
 
 function adaptUpdates(dt, kUsed) {
@@ -126,7 +115,7 @@ function adaptUpdates(dt, kUsed) {
 
 function loop() {
   requestAnimationFrame(loop);
-  if (!solver || inflight >= 2) return;
+  if (!solver || inflight >= 2 || (!running && !pendingLoad)) return;
   const didRun = running, kUsed = solver.updates;
   const enc = device.createCommandEncoder();
   // On a load change: two extra state iterations so the accuracy gate reopens quickly, and a fresh step scale
@@ -138,29 +127,19 @@ function loop() {
   // a load-change frame trades one design update for the extra state iterations, so dragging keeps the frame rate
   if (didRun) { solver.updates = isLoad ? Math.max(1, kUsed - 1) : kUsed; solver.encodeFrame(enc, extra); solver.updates = kUsed; }
   else if (extra.length) solver.fine.encode(enc, [{ name: 'load', ops: extra }]);
-  let target, doRb = false;
-  if (READBACK) {
-    const W = gpuCanvas.width, H = gpuCanvas.height;
-    if (!rbTex || rbW !== W || rbH !== H) {
-      rbW = W; rbH = H;
-      rbTex = device.createTexture({ size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-      rbBuf = device.createBuffer({ size: Math.ceil(W * 4 / 256) * 256 * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    }
-    target = rbTex.createView(); doRb = !rbBusy;
-  } else target = ctx.getCurrentTexture().createView();
+  const target = (READBACK ? rbTex : ctx.getCurrentTexture()).createView();
+  const doRb = READBACK && !rbBusy;
   const pass = enc.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store', clearValue: { r: 1, g: 1, b: 1, a: 1 } }] });
   pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3); pass.end();
-  const bpr = Math.ceil(rbW * 4 / 256) * 256;
-  if (doRb) enc.copyTextureToBuffer({ texture: rbTex }, { buffer: rbBuf, bytesPerRow: bpr }, [rbW, rbH]);
+  if (doRb) enc.copyTextureToBuffer({ texture: rbTex }, { buffer: rbBuf, bytesPerRow }, [NX, NY]);
   const tSubmit = performance.now();
   device.queue.submit([enc.finish()]);
   if (doRb) {
     rbBusy = true;
-    const W = rbW, H = rbH, buf = rbBuf;
-    buf.mapAsync(GPUMapMode.READ).then(() => {
-      const src = new Uint8Array(buf.getMappedRange()), img = new ImageData(W, H);
-      for (let y = 0; y < H; y++) img.data.set(src.subarray(y * bpr, y * bpr + W * 4), y * W * 4);
-      buf.unmap(); ctx.putImageData(img, 0, 0); rbBusy = false;
+    rbBuf.mapAsync(GPUMapMode.READ).then(() => {
+      const src = new Uint8Array(rbBuf.getMappedRange()), img = new ImageData(NX, NY);
+      for (let y = 0; y < NY; y++) img.data.set(src.subarray(y * bytesPerRow, y * bytesPerRow + NX * 4), y * NX * 4);
+      rbBuf.unmap(); ctx.putImageData(img, 0, 0); rbBusy = false;
     });
   }
   inflight++;
@@ -175,7 +154,7 @@ function loop() {
 // occasional non-blocking readback of the fine-level stats (volume fraction)
 let statsBusy = false, statsBuf;
 async function readStats() {
-  if (statsBusy || !solver) return;
+  if (statsBusy || !solver || !running) return;
   statsBusy = true;
   statsBuf ||= device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   const enc = device.createCommandEncoder();

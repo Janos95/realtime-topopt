@@ -23,21 +23,34 @@ fn cut(h: f32, upper: bool) -> i32 {
   return i + i32(c < h || (upper && c == h));
 }
 
+// Include cut cells a short way past the rim, while keeping the
+// outside edge stiff enough for new material to merge into the joint.
+fn sleeveRadius(pr: Prim) -> f32 {
+  return pr.a.w + 0.25 * R.h;
+}
+
 fn bits(pr: Prim, p: vec2f, y: i32) -> u32 {
   if (pr.info.x == 1u) {
     if (any(p < pr.a.xz) || any(p > pr.b.xz)) { return 0u; }
     return span(cut(pr.a.y, false), cut(pr.b.y, true), y);
   }
-  // A sphere is the zero-length capsule (the host repeats a).
+  // Horizontal capsules, spheres and sleeves cut a single vertical interval.
+  // A sleeve ends at its two flat faces. Its bore is handled by sleevePhase.
+  let sleeve = pr.info.x == 5u;
   let ab = pr.b.xyz - pr.a.xyz;
   let len2 = dot(ab, ab);
-  // A horizontal capsule or a sphere cuts a single vertical interval.
-  // Solve it once per column, including the bores of the robot link.
-  if (ab.y == 0.0) {
+  if (sleeve || ab.y == 0.0) {
     let ap = p - pr.a.xz;
-    let t = clamp(dot(ap, ab.xz) / max(len2, 1.e-12), 0.0, 1.0);
-    let d = ap - t * ab.xz;
-    let h2 = pr.a.w * pr.a.w - dot(d, d);
+    var h2: f32;
+    if (sleeve) {
+      if (p.y < pr.a.z || p.y > pr.b.z) { return 0u; }
+      let r = sleeveRadius(pr);
+      h2 = r*r - ap.x*ap.x;
+    } else {
+      let t = clamp(dot(ap, ab.xz) / max(len2, 1.e-12), 0.0, 1.0);
+      let d = ap - t * ab.xz;
+      h2 = pr.a.w * pr.a.w - dot(d, d);
+    }
     if (h2 < 0.0) { return 0u; }
     let h = sqrt(h2);
     return span(cut(pr.a.y - h, false), cut(pr.a.y + h, true), y);
@@ -54,6 +67,20 @@ fn bits(pr: Prim, p: vec2f, y: i32) -> u32 {
   return word;
 }
 
+// Give each cut cell a material fraction using the distance to the two
+// circular faces. The same phase supplies stiffness and the display.
+fn sleevePhase(p: vec3f, last: u32) -> f32 {
+  for (var k = i32(last); k >= 0; k--) {
+    let pr = R.prims[k];
+    if (pr.info.x != 5u || p.z < pr.a.z || p.z > pr.b.z) { continue; }
+    let d = distance(p.xy, pr.a.xy);
+    if (d > sleeveRadius(pr)) { continue; }
+    let depth = min(pr.a.w - d, d - pr.b.w);
+    return sqrt(smoothstep(-1.5 * R.h, 1.5 * R.h, depth));
+  }
+  return 1.;
+}
+
 @compute @workgroup_size(32, 1, 4)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= R.nex || g.z >= R.nez) { return; }
@@ -66,6 +93,8 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     let old = REG[i];
     var occupied = 0u;
     var solid = 0u;
+    var sleeves = 0u;
+    var lastSleeve = 0u;
     var partial = 0u;
     // Apply the non-ribbon primitives and the nearest ribbon in order.
     var m = prims;
@@ -84,6 +113,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
           let room = span(top, top + i32(extra & 65535u), y);
           occupied |= room;
           solid &= ~room;
+          sleeves &= ~room;
         }
         if (col.d2 <= hw*hw) {
           h = span(col.bottom, i32(ceil(col.top)), y);
@@ -95,6 +125,11 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
       }
       occupied = select(occupied | h, occupied & ~h, pr.info.y == 0u);
       solid = select(solid & ~h, solid | h, pr.info.y == 1u);
+      sleeves &= ~h;
+      if (pr.info.x == 5u && h != 0u && pr.info.y == 1u) {
+        sleeves |= h;
+        lastSleeve = k;
+      }
     }
     occupied &= span(0, i32(R.ney), y);
     if (old != occupied) { REG[i] = occupied; }
@@ -107,7 +142,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
       if ((occupied & b) != 0u) {
         if (mode == 1u) { PHISAVE[idx] = 0.0; }
         else if ((old & b) == 0u || mode == 2u) { PHISAVE[idx] = PHI[idx]; }
-        PHI[idx] = select(f32((solid & b) != 0u), sqrt(min(1.0, max(0., col.top - f32(iy)))), (partial & b) != 0u);
+        var phase = f32((solid & b) != 0u);
+        if ((partial & b) != 0u) { phase = sqrt(saturate(col.top - f32(iy))); }
+        if ((sleeves & b) != 0u) { phase = sleevePhase(vec3f(p.x, (f32(iy) + 0.5) * R.h, p.y), lastSleeve); }
+        PHI[idx] = phase;
       } else {
         PHI[idx] = PHISAVE[idx];
       }
