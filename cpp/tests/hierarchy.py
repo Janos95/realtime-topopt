@@ -170,6 +170,26 @@ load 0.85 0.7 0.6 0.06 -1 1
     for ext in (".phi", ".v"):
         assert field("paused"+ext) == field("live"+ext), "pause changed the trajectory"
 
+    # Move a uniform beam off a free face in quarter-cell increments,
+    # without optimization. Interpolate stiffness (phi squared) against
+    # empty space. The patch starts at x=54, so x=27 moves half as far.
+    pulls = "".join(f"load 0.875 0.5 {0.9375-i/128} 0.0625 -1 1\ncontrols\ndump pull{i}\n"
+                    for i in range(1, 9))
+    session("""grid 64 32 32
+param followLoad 1
+param phi0 1
+param designStep 0
+support 0 0 0 0 1 1
+load 0.875 0.5 0.9375 0.0625 -1 1
+init
+""" + pulls)
+    for i in range(1, 9):
+        p = field(f"pull{i}.phi")
+        edge = p[-64:]  # outer row, x from the support to the tip of the beam
+        assert edge[0] == 1 and p[-1-8*64*32] == 1, "lost support or interior material"
+        assert isclose(edge[27]**2, 0.875**i, rel_tol=2e-5), "expected half motion at half span"
+        assert isclose(edge[-1]**2, 0.75**i, rel_tol=2e-5), "material stuck to the free face"
+
     # Reuse the hierarchy after the active grid has changed twice.
     # Neither the old corrections nor the saved fine detail may leak
     # into the new run, even partway through a coarse visit.

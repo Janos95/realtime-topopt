@@ -26,19 +26,9 @@ fn freePhi(p: vec3u) -> f32 {
   return phi[i];
 }
 
-fn shift(g: vec3f, m: vec4f) -> vec3f {
-  if (G.floor != 0u) {
-    return vec3f(0.0, m.xy) * smoothstep(0.0, max(m.z, 1.0), g.y);
-  }
-  // Translate the entire loaded patch. Taper the transverse motion to
-  // zero at the domain faces so a long sweep doesn't clip off members.
-  let tip = motion[G.nx + 1u];
-  let size = vec2f(f32(G.ny), f32(G.nz));
-  let span = 2.0 * (tip.zw + abs(m.xy));
-  let lo = max(vec2f(1.0), min(tip.xy - tip.zw, span));
-  let hi = max(vec2f(1.0), min(size - tip.xy - tip.zw, span));
-  let w = min(g.yz / lo, (size - g.yz) / hi);
-  return vec3f(m.w * min(1.0, g.x / m.z), m.xy * min(vec2f(1.0), w));
+fn shift(y: f32, m: vec4f) -> vec3f {
+  if (G.floor == 0u) { return m.xyz; }
+  return m.xyz * smoothstep(0.0, max(m.w, 1.0), y);
 }
 
 @compute @workgroup_size(32, 4)
@@ -46,9 +36,9 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let n = vec3u(G.nx, G.ny, G.nz);
   if (any(g > n)) { return; }
   let m = motion[g.x];
-  let c = vec3f(g) + shift(vec3f(g) + 0.5, m);
+  let c = vec3f(g) + shift(f32(g.y) + 0.5, m);
   let a = clamp(c, vec3f(0.0), vec3f(n - 1u));
-  let b = clamp(vec3f(g) + shift(vec3f(g), m), vec3f(0.0), vec3f(n));
+  let b = clamp(vec3f(g) + shift(f32(g.y), m), vec3f(0.0), vec3f(n));
   var u = vec3f(0.0);
   var fraction = 0.0;
   let bh = 0.5 * b;
@@ -67,8 +57,16 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     u += expand(v[i]) * wu.x * wu.y * wu.z;
   }
   if (all(g < n)) {
-    let inside = all(c >= vec3f(-0.5)) && all(c < vec3f(n) - 0.5);
-    next[cell(g)] = select(0.0, sqrt(fraction), inside);
+    if (G.floor != 0u) {
+      // Keep the cell-center convention of the pad and ribbon masks.
+      let inside = all(c >= vec3f(-0.5)) && all(c < vec3f(n) - 0.5);
+      next[cell(g)] = select(0.0, sqrt(fraction), inside);
+    } else {
+      // Interpolate against empty space beyond the cantilever's free
+      // faces so even a subcell move can pull material away.
+      let cover = max(vec3f(0.0), 1.0 - abs(c - a));
+      next[cell(g)] = sqrt(fraction * cover.x * cover.y * cover.z);
+    }
   }
   let word = (g.z * (G.ny + 1u) + g.y) * ((G.nx + 8u) >> 3u) + (g.x >> 3u);
   let free = mask[word] >> (4u * (g.x & 7u));

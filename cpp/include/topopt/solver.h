@@ -38,9 +38,9 @@ struct SolverParams {
   double volPenalty = 36;  // weight of the volume cost mean(phi^2)
   double gamma = 0.35;     // perimeter weight (relative to the domain height); smaller: finer structures
   double eps = 0.95;       // interface parameter in cells (about 2.8 cells from 10% to 90%)
-  // Warm start moves for the demo geometries. A patch without a pad shifts
-  // the structure in Y/Z relative to x=0. A pad or X-spanning ribbon moves
-  // relative to the floor at y=0. Use only with those supports.
+  // Move both fields with the load. A cantilever stretches and shears
+  // from x=0. A pad or X-spanning ribbon moves relative to the floor at
+  // y=0. Use only with those support layouts.
   bool followLoad = false;
   int loadPad = 0;         // thickness in cells of a solid pad at the load patch (0: none)
   bool surfacePad = false; // pad ends at the load elevation, with the space above the plane kept clear

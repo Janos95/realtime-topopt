@@ -104,8 +104,10 @@ The GPU runs the whole cycle without a CPU decision between passes.
 `coarseStart` selects the length of the initial coarse visit. `quarterStart` uses quarter resolution
 for the first part of that visit. An edit can start another visit of up to `coarseOnMove` updates,
 with shorter visits for small movements. Unsupported depths are skipped. The demo starts at half
-resolution and uses `followLoad` to move the design and displacement with the load, tapering the motion
-toward the supports. This assumes one of the demo support layouts described in `solver.h`.
+resolution and uses `followLoad` to move the design and displacement with the load. A cantilever
+moves in proportion to its distance from the fixed end, up to the loaded patch. Its free faces
+interpolate against empty space so a subcell move can pull material away. A deck's motion
+tapers toward the floor and uses the same cell-center boundary test as its mask.
 
 On entry, store the fine field and the restriction of its free phase. On return, interpolate the
 **change** relative to that restriction. An unchanged coarse field gives a zero correction.

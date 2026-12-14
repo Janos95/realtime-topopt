@@ -182,7 +182,7 @@ struct Field {
   wgsl::Defines defines() const {
     wgsl::Defines d;
     d.set("PACK_WORK", o.packedVectors);
-    d.set("SHIFT_N", (g.nx << levels.front().l) + 2);
+    d.set("SHIFT_N", (g.nx << levels.front().l) + 1);
     d.setFloat("ADD_OMEGA", .8 / radius);
     // elasticity constants of the modal element matrix
     const double nu = o.nu, lam = nu / ((1 + nu) * (1 - 2 * nu)), mu = 1 / (2 * (1 + nu));
@@ -818,22 +818,19 @@ struct Field {
     const bool moved = previous.size() == now.size() && previous != now;
     if (moved) {
       const bool floor = useLoadPad() || useRibbonLoad;
-      // One motion per X node, then the patch centre and radii in Y/Z.
-      // Keep these values out of the cached dispatch key during a drag.
-      std::vector<std::array<float, 4>> shift(now.size() + 1);
-      const float radius = float(load.w * g.nx * 0.5);
-      shift.back() = {float(load.cy * g.ny), float(load.cz * g.nz), radius,
-                      load.wz < 0 ? radius : float(load.wz * g.nz * 0.5)};
+      // Anchor the move at the supports. A linear shear preserves straight
+      // members. For decks the shader tapers by height instead of span.
+      std::vector<std::array<float, 4>> shift(now.size());
       const float start = std::max(1.f, float((load.cx - load.w / 2) * g.nx));
       for (uint32_t x = 0; x <= g.nx; x++) {
-        const float t = std::min(1.f, x / start);
-        const float w = floor ? 1.f : t * t * (3 - 2 * t);
+        const float w = floor ? 1.f : std::min(1.f, x / start);
+        const float dx = floor ? 0 : previous[x][2] - now[x][2];
         const float dy = previous[x][0] - now[x][0];
         const float dz = floor && !useRibbonLoad ? 0 : previous[x][1] - now[x][1];
-        shift[x] = {dy * w, dz * w, floor ? now[x][0] : start, previous[x][2] - now[x][2]};
+        shift[x] = {dx * w, dy * w, dz * w, now[x][0]};
       }
       const auto bytes = shift.size() * sizeof(shift[0]);
-      if (!motion) motion = uniform(((g.nx << levels.front().l) + 2) * 16ull);
+      if (!motion) motion = uniform(((g.nx << levels.front().l) + 1) * 16ull);
       queue.WriteBuffer(motion, 0, shift.data(), bytes);
       const auto& h = levels[0];
       const bool masked = appliedMask == 2 && !bare;
