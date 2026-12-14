@@ -1,6 +1,6 @@
 // Realtime 3D phase-field topology optimization (minimum compliance) on a regular hex grid.
 //
-// Model (Penzler, Rumpf, Wirth): a phase field phi per cell with stiffness emin + (e0 - emin) * max(phi, 0)^2,
+// Model: a phase field phi per cell with stiffness emin + (e0 - emin) * max(phi, 0)^2,
 // volume cost volPenalty * mean(phi^2), a Modica-Mortola perimeter term (weight gamma, interface parameter eps in
 // cells) and a nonnegative phase with no upper bound. Optional solid pad under the load patch.
 // One geometric hierarchy holds displacement and design. Each update
