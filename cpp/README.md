@@ -107,7 +107,7 @@ with shorter visits for small movements. Unsupported depths are skipped. The dem
 resolution.
 
 The demo enables `followLoad`, an optional geometric warm start. On a load edit it shifts the
-previous design and displacement before optimization resumes. A cantilever moves in proportion
+previous design and displacement, even while paused. A cantilever moves in proportion
 to its distance from the fixed end, up to the loaded patch. Deck motion tapers toward the floor.
 All scenes interpolate free material against empty space beyond the grid, so even a subcell move
 can pull it away from a face. Prescribed geometry is then reapplied. This changes the starting

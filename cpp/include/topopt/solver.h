@@ -49,7 +49,7 @@ struct SolverParams {
   double emin = 1e-4, e0 = 1;      // stiffness of void and of solid
   double phi0 = 0.5;               // uniform start value
   // Design corrections in a coupled cycle.
-  double designStep = 0.7;     // multiplier on the coarse step, zero freezes all design updates
+  double designStep = 0.7;     // coarse step multiplier. At zero, edits can still move material.
   double moveLimit = 1;        // hard limit on each prolongated correction and local smoothing step
   double softMoveLimit = 0.15; // soft limit in the coarse predictor and corrector
   // Three signed 18-bit components share an exponent. Disable to
